@@ -3,13 +3,205 @@ version: '0.8'
 canonical_name: bmad-v7-brownfield-feature-planning-codex@0.8
 title: BMAD 7 · Codex · Планирование фичи
 description: Планирование одной фичи для одного репозитория. BMAD Method 7.2.1 и TEA 4.10.3 из каталога Codex. Выберите отдельную сессию для каждой попытки и включите согласования.
-start_node_id: ai-plan-initiative
+start_node_id: command-init-git-submodules
 failure_node_id: terminal-complete
 fail_on_missing_declared_output: true
 fail_on_missing_expected_mutation: false
 multirepository: false
 nodes:
-  - id: ai-plan-initiative
+  - id: command-init-git-submodules
+    title: Инициализировать Git submodules
+    type: command
+    execution_context: []
+    instruction: |
+      set -u
+      export GIT_TERMINAL_PROMPT=0
+      # Платформа запускает command-ноду либо из корня run-workspace, либо из каталога
+      # первичного репозитория (<runRoot>/<alias>), поэтому корень ищем по .hgsdlc,
+      # а репозитории берём из всех подкаталогов этого корня.
+      # Каждый сетевой вызов git обязан иметь потолок времени: полумёртвый хост даёт
+      # два режима зависания — дропнутый SYN молчит ~130 c, а установленный TCP без
+      # SSH-баннера держит connect вечно. BatchMode запрещает любые интерактивные
+      # вопросы; accept-new сам принимает новые хосты и сразу ругается на подменённый
+      # ключ; ConnectTimeout ограничивает TCP-connect и баннер-обмен; ServerAlive*
+      # убивает замерший обмен после коннекта.
+      # Инструкция рендерится FreeMarker — шаблонных обращений в фигурных скобках
+      # тут нет, только $var, $(...) и $((...)).
+      export GIT_SSH_COMMAND='ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=3'
+
+      if command -v timeout >/dev/null 2>&1; then
+        bounded() { local secs=$1; shift; timeout "$secs" "$@"; }
+      else
+        bounded() { local secs=$1; shift; "$@"; }
+      fi
+
+      host_port_of_url() {
+        local url=$1 rest hp host port
+        url=$1
+        case "$url" in
+          *://*)
+            rest=$(printf '%s' "$url" | sed -E 's#^[a-zA-Z0-9+.-]+://##')
+            hp=$(printf '%s' "$rest" | sed -E 's#/.*$##; s#^([^/@]*@)?##')
+            ;;
+          *:*)
+            hp=$(printf '%s' "$url" | sed -E 's#:.*$##; s#^([^/@]*@)?##')
+            ;;
+          *)
+            return 0
+            ;;
+        esac
+        host=$(printf '%s' "$hp" | cut -d: -f1)
+        port=$(printf '%s' "$hp" | cut -s -d: -f2)
+        case "$port" in
+          ''|*[!0-9]*) port='' ;;
+        esac
+        if [ -z "$port" ]; then
+          case "$url" in
+            https://*) port=443 ;;
+            http://*)  port=80 ;;
+            *)         port=22 ;;
+          esac
+        fi
+        [ -n "$host" ] || return 0
+        printf '%s %s\n' "$host" "$port"
+      }
+
+      probe_url() {
+        local url=$1 hp h p
+        url=$1
+        hp=$(host_port_of_url "$url")
+        if [ -z "$hp" ]; then
+          return 0
+        fi
+        read -r h p <<<"$hp"
+        case " $ok_hosts " in *" $h:$p "*) return 0 ;; esac
+        case " $bad_hosts " in *" $h:$p "*) return 1 ;; esac
+        printf 'probe %s:%s ...\n' "$h" "$p" >&2
+        if bounded 30 git ls-remote "$url" </dev/null >/dev/null 2>&1; then
+          ok_hosts="$ok_hosts $h:$p"
+          return 0
+        fi
+        bad_hosts="$bad_hosts $h:$p"
+        printf 'unreachable: host %s:%s ne otvechaet, ego submoduli propuskayutsya\n' "$h" "$p" >&2
+        return 1
+      }
+
+      root="$PWD"
+      depth=0
+      while [ "$depth" -lt 4 ] && [ ! -d "$root/.hgsdlc" ]; do
+        root=$(dirname "$root")
+        depth=$((depth + 1))
+      done
+      if [ ! -d "$root/.hgsdlc" ]; then
+        root="$PWD"
+      fi
+      printf '%s\n' "cwd: $PWD" "run workspace: $root"
+
+      targets=""
+      for name in "$root"/*; do
+        if [ -f "$name/.gitmodules" ]; then
+          base=$(basename "$name")
+          targets="$targets $base"
+        fi
+      done
+      if [ -z "$targets" ] && [ -f .gitmodules ]; then
+        targets="."
+        root="$PWD"
+      fi
+
+      if [ -z "$targets" ]; then
+        printf '%s\n' 'No .gitmodules in workspace repositories; submodule initialization skipped.' >&2
+        exit 0
+      fi
+
+      printf '%s\n' "repositories with .gitmodules:$targets" >&2
+
+      status=0
+      for repo in $targets; do
+        printf '=== repository: %s\n' "$repo" >&2
+        ( cd "$root/$repo" && git submodule sync --recursive >/dev/null 2>&1 )
+
+        ok_hosts=""
+        bad_hosts=""
+        reachable_paths=""
+        bad_paths=""
+
+        while read -r _key url; do
+          [ -n "$url" ] || continue
+          name=$(printf '%s' "$_key" | sed -E 's/^submodule\.//; s/\.url$//')
+          path=$( cd "$root/$repo" && git config -f .gitmodules --get "submodule.$name.path" )
+          [ -n "$path" ] || continue
+          if probe_url "$url"; then
+            reachable_paths="$reachable_paths $path"
+          else
+            bad_paths="$bad_paths $path"
+          fi
+        done < <( cd "$root/$repo" && git config -f .gitmodules --get-regexp '^submodule\..*\.url$' )
+
+        if [ -n "$bad_paths" ]; then
+          printf '%s\n' "unavailable:$bad_paths" >&2
+        fi
+
+        if [ -n "$reachable_paths" ]; then
+          if ! ( cd "$root/$repo" && bounded 2700 git submodule update --init --force --recursive --jobs 4 -- $reachable_paths ); then
+            printf '%s\n' 'WARN: общий проход завершился с ошибкой, повторяю по одному сабмодулю' >&2
+            ok_list=""
+            retry_bad=""
+            for spath in $reachable_paths; do
+              if ( cd "$root/$repo" && bounded 900 git submodule update --init --force --recursive -- "$spath" >/dev/null 2>&1 ); then
+                ok_list="$ok_list $spath"
+              else
+                retry_bad="$retry_bad $spath"
+              fi
+            done
+            [ -n "$ok_list" ] || ok_list=' none'
+            printf '%s\n' "initialized:$ok_list" >&2
+            all_bad=""
+            for b in $retry_bad $bad_paths; do
+              case " $all_bad " in *" $b "*) ;; *) all_bad="$all_bad $b" ;; esac
+            done
+            [ -n "$all_bad" ] || all_bad=' none'
+            printf '%s\n' "unavailable:$all_bad" >&2
+          fi
+        fi
+
+        empty=""
+        while read -r _key path; do
+          [ -n "$path" ] || continue
+          count=$(find "$root/$repo/$path" -mindepth 1 -maxdepth 1 ! -name .git 2>/dev/null | wc -l | tr -d ' ')
+          [ "$count" = "0" ] && empty="$empty $path"
+        done < <( cd "$root/$repo" && git config -f .gitmodules --get-regexp '^submodule\..*\.path$' )
+
+        if [ -n "$empty" ]; then
+          printf '%s\n' "EMPTY (по этим контурам сверка кодом недоступна):$empty" >&2
+        else
+          printf '%s\n' 'EMPTY: нет — все объявленные сабмодули имеют содержимое' >&2
+        fi
+
+        filled=$(find "$root/$repo" -mindepth 2 -maxdepth 2 -name .git 2>/dev/null | wc -l | tr -d ' ')
+        if [ "$filled" = "0" ]; then
+          if [ -n "$reachable_paths" ]; then
+            printf '%s\n' "ERROR: в $repo не инициализирован ни один сабмодуль, хотя хосты отвечали; проверь права и URL" >&2
+            status=1
+          elif [ -n "$bad_paths" ]; then
+            printf '%s\n' "WARN: в $repo все хосты сабмодулей недоступны:$bad_hosts — флоу продолжается; сверка кода только по основному репозиторию (unavailable:$bad_paths)" >&2
+          else
+            printf '%s\n' "WARN: в $repo .gitmodules без валидных инициализируемых записей — пропускаю" >&2
+          fi
+        fi
+      done
+
+      for repo in $targets; do
+        ( cd "$root/$repo" && git submodule status --recursive | sed "s/^/submodule($repo): /" )
+      done
+
+      exit "$status"
+
+    produced_artifacts: []
+    expected_mutations: []
+    on_success:
+      transition: ai-analyze-feature
+  - id: ai-analyze-feature
     title: BMAD · Выбрать инициативу и подготовить планирование
     type: ai
     execution_context: []
@@ -47,7 +239,7 @@ nodes:
         required: true
     expected_mutations: []
     on_success:
-      transition: ai-analyze-feature
+      transition: ai-clarify-feature
     skill_refs:
       - bmad-7-2-1-codex-ad543bde02@0.1
       - bmod-method-7-2-1-codex-ba421b9a35@0.1
@@ -61,7 +253,7 @@ nodes:
       - bmad-agent-ux-designer-7-2-1-codex-d892ee73c9@0.1
       - bmad-agent-architect-7-2-1-codex-b6224fe6cd@0.1
       - bmad-tea-test-design-4-10-3-codex-06ba313912@0.1
-  - id: ai-analyze-feature
+  - id: ai-clarify-feature
     title: Mary · Уточнить границы изменения
     type: ai
     execution_context:
@@ -69,7 +261,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
     routing_type: static
     clarification:
@@ -118,7 +310,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-analyze-feature
+        node_id: ai-clarify-feature
         path: feature-analysis.md
     instruction: |
       Проверьте цель, границы, критерии и ответы в feature-analysis.md. Выберите Approve для согласования или Rework с конкретными замечаниями для возврата на доработку.
@@ -128,7 +320,7 @@ nodes:
     on_approve:
       transition: ai-initiative-prd
     on_rework:
-      transition: ai-analyze-feature
+      transition: ai-clarify-feature
   - id: ai-initiative-prd
     title: John · Определить изменения PRD инициативы
     type: ai
@@ -137,13 +329,13 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-analyze-feature
+        node_id: ai-clarify-feature
         path: feature-analysis.md
       - type: artifact_ref
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
       - type: artifact_ref
         required: false
@@ -238,7 +430,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-analyze-feature
+        node_id: ai-clarify-feature
         path: feature-analysis.md
       - type: artifact_ref
         required: true
@@ -256,7 +448,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
       - type: artifact_ref
         required: false
@@ -347,7 +539,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-analyze-feature
+        node_id: ai-clarify-feature
         path: feature-analysis.md
       - type: artifact_ref
         required: true
@@ -359,7 +551,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
     routing_type: dynamic
     clarification:
@@ -473,7 +665,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
       - type: artifact_ref
         required: false
@@ -551,13 +743,13 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-analyze-feature
+        node_id: ai-clarify-feature
         path: feature-analysis.md
       - type: artifact_ref
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
       - type: artifact_ref
         required: false
@@ -654,7 +846,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
     routing_type: dynamic
     clarification:
@@ -764,7 +956,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
     routing_type: static
     clarification:
@@ -850,13 +1042,13 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-analyze-feature
+        node_id: ai-clarify-feature
         path: feature-analysis.md
       - type: artifact_ref
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
       - type: artifact_ref
         required: false
@@ -948,7 +1140,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
       - type: artifact_ref
         required: false
@@ -1059,7 +1251,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
       - type: artifact_ref
         required: false
@@ -1188,7 +1380,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
     routing_type: dynamic
     clarification:
@@ -1329,7 +1521,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
       - type: artifact_ref
         required: true
@@ -1449,7 +1641,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
       - type: artifact_ref
         required: true
@@ -1551,7 +1743,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
       - type: artifact_ref
         required: true
@@ -1631,7 +1823,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
       - type: artifact_ref
         required: true
@@ -1724,7 +1916,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
       - type: artifact_ref
         required: false
@@ -1810,7 +2002,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
       - type: artifact_ref
         required: true
@@ -1927,7 +2119,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
     routing_type: static
     clarification:
@@ -1983,7 +2175,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
     routing_type: static
     clarification:
@@ -2066,7 +2258,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
     routing_type: static
     clarification:
@@ -2143,7 +2335,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
       - type: artifact_ref
         required: true
@@ -2235,7 +2427,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
     routing_type: static
     clarification:
@@ -2318,7 +2510,7 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-plan-initiative
+        node_id: ai-analyze-feature
         path: baseline.md
     routing_type: static
     clarification:
