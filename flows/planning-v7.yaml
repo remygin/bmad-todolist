@@ -1,207 +1,16 @@
 id: bmad-v7-brownfield-feature-planning-codex
-version: '0.7'
-canonical_name: bmad-v7-brownfield-feature-planning-codex@0.7
+version: '0.8'
+canonical_name: bmad-v7-brownfield-feature-planning-codex@0.8
 title: BMAD 7 · Codex · Планирование фичи
-description: Планирование одной фичи в выбранном репозитории. BMAD Method 7.2.1 и TEA 4.10.3 закреплены в каталоге. Выберите отдельную сессию для каждой попытки.
-start_node_id: command-init-git-submodules
+description: Планирование одной фичи для одного репозитория. BMAD Method 7.2.1 и TEA 4.10.3 из каталога Codex. Выберите отдельную сессию для каждой попытки и включите согласования.
+start_node_id: ai-plan-initiative
 failure_node_id: terminal-complete
 fail_on_missing_declared_output: true
 fail_on_missing_expected_mutation: false
 multirepository: false
 nodes:
-  - id: command-init-git-submodules
-    title: Инициализировать Git submodules
-    type: command
-    execution_context: []
-    instruction: |
-      set -u
-      export GIT_TERMINAL_PROMPT=0
-      # Платформа запускает command-ноду либо из корня run-workspace, либо из каталога
-      # первичного репозитория (<runRoot>/<alias>), поэтому корень ищем по .hgsdlc,
-      # а репозитории берём из всех подкаталогов этого корня.
-      # Каждый сетевой вызов git обязан иметь потолок времени: полумёртвый хост даёт
-      # два режима зависания — дропнутый SYN молчит ~130 c, а установленный TCP без
-      # SSH-баннера держит connect вечно. BatchMode запрещает любые интерактивные
-      # вопросы; accept-new сам принимает новые хосты и сразу ругается на подменённый
-      # ключ; ConnectTimeout ограничивает TCP-connect и баннер-обмен; ServerAlive*
-      # убивает замерший обмен после коннекта.
-      # Инструкция рендерится FreeMarker — шаблонных обращений в фигурных скобках
-      # тут нет, только $var, $(...) и $((...)).
-      export GIT_SSH_COMMAND='ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=3'
-
-      if command -v timeout >/dev/null 2>&1; then
-        bounded() { local secs=$1; shift; timeout "$secs" "$@"; }
-      else
-        bounded() { local secs=$1; shift; "$@"; }
-      fi
-
-      host_port_of_url() {
-        local url=$1 rest hp host port
-        url=$1
-        case "$url" in
-          *://*)
-            rest=$(printf '%s' "$url" | sed -E 's#^[a-zA-Z0-9+.-]+://##')
-            hp=$(printf '%s' "$rest" | sed -E 's#/.*$##; s#^([^/@]*@)?##')
-            ;;
-          *:*)
-            hp=$(printf '%s' "$url" | sed -E 's#:.*$##; s#^([^/@]*@)?##')
-            ;;
-          *)
-            return 0
-            ;;
-        esac
-        host=$(printf '%s' "$hp" | cut -d: -f1)
-        port=$(printf '%s' "$hp" | cut -s -d: -f2)
-        case "$port" in
-          ''|*[!0-9]*) port='' ;;
-        esac
-        if [ -z "$port" ]; then
-          case "$url" in
-            https://*) port=443 ;;
-            http://*)  port=80 ;;
-            *)         port=22 ;;
-          esac
-        fi
-        [ -n "$host" ] || return 0
-        printf '%s %s\n' "$host" "$port"
-      }
-
-      probe_url() {
-        local url=$1 hp h p
-        url=$1
-        hp=$(host_port_of_url "$url")
-        if [ -z "$hp" ]; then
-          return 0
-        fi
-        read -r h p <<<"$hp"
-        case " $ok_hosts " in *" $h:$p "*) return 0 ;; esac
-        case " $bad_hosts " in *" $h:$p "*) return 1 ;; esac
-        printf 'probe %s:%s ...\n' "$h" "$p" >&2
-        if bounded 30 git ls-remote "$url" </dev/null >/dev/null 2>&1; then
-          ok_hosts="$ok_hosts $h:$p"
-          return 0
-        fi
-        bad_hosts="$bad_hosts $h:$p"
-        printf 'unreachable: host %s:%s ne otvechaet, ego submoduli propuskayutsya\n' "$h" "$p" >&2
-        return 1
-      }
-
-      root="$PWD"
-      depth=0
-      while [ "$depth" -lt 4 ] && [ ! -d "$root/.hgsdlc" ]; do
-        root=$(dirname "$root")
-        depth=$((depth + 1))
-      done
-      if [ ! -d "$root/.hgsdlc" ]; then
-        root="$PWD"
-      fi
-      printf '%s\n' "cwd: $PWD" "run workspace: $root"
-
-      targets=""
-      for name in "$root"/*; do
-        if [ -f "$name/.gitmodules" ]; then
-          base=$(basename "$name")
-          targets="$targets $base"
-        fi
-      done
-      if [ -z "$targets" ] && [ -f .gitmodules ]; then
-        targets="."
-        root="$PWD"
-      fi
-
-      if [ -z "$targets" ]; then
-        printf '%s\n' 'No .gitmodules in workspace repositories; submodule initialization skipped.' >&2
-        exit 0
-      fi
-
-      printf '%s\n' "repositories with .gitmodules:$targets" >&2
-
-      status=0
-      for repo in $targets; do
-        printf '=== repository: %s\n' "$repo" >&2
-        ( cd "$root/$repo" && git submodule sync --recursive >/dev/null 2>&1 )
-
-        ok_hosts=""
-        bad_hosts=""
-        reachable_paths=""
-        bad_paths=""
-
-        while read -r _key url; do
-          [ -n "$url" ] || continue
-          name=$(printf '%s' "$_key" | sed -E 's/^submodule\.//; s/\.url$//')
-          path=$( cd "$root/$repo" && git config -f .gitmodules --get "submodule.$name.path" )
-          [ -n "$path" ] || continue
-          if probe_url "$url"; then
-            reachable_paths="$reachable_paths $path"
-          else
-            bad_paths="$bad_paths $path"
-          fi
-        done < <( cd "$root/$repo" && git config -f .gitmodules --get-regexp '^submodule\..*\.url$' )
-
-        if [ -n "$bad_paths" ]; then
-          printf '%s\n' "unavailable:$bad_paths" >&2
-        fi
-
-        if [ -n "$reachable_paths" ]; then
-          if ! ( cd "$root/$repo" && bounded 2700 git submodule update --init --force --recursive --jobs 4 -- $reachable_paths ); then
-            printf '%s\n' 'WARN: общий проход завершился с ошибкой, повторяю по одному сабмодулю' >&2
-            ok_list=""
-            retry_bad=""
-            for spath in $reachable_paths; do
-              if ( cd "$root/$repo" && bounded 900 git submodule update --init --force --recursive -- "$spath" >/dev/null 2>&1 ); then
-                ok_list="$ok_list $spath"
-              else
-                retry_bad="$retry_bad $spath"
-              fi
-            done
-            [ -n "$ok_list" ] || ok_list=' none'
-            printf '%s\n' "initialized:$ok_list" >&2
-            all_bad=""
-            for b in $retry_bad $bad_paths; do
-              case " $all_bad " in *" $b "*) ;; *) all_bad="$all_bad $b" ;; esac
-            done
-            [ -n "$all_bad" ] || all_bad=' none'
-            printf '%s\n' "unavailable:$all_bad" >&2
-          fi
-        fi
-
-        empty=""
-        while read -r _key path; do
-          [ -n "$path" ] || continue
-          count=$(find "$root/$repo/$path" -mindepth 1 -maxdepth 1 ! -name .git 2>/dev/null | wc -l | tr -d ' ')
-          [ "$count" = "0" ] && empty="$empty $path"
-        done < <( cd "$root/$repo" && git config -f .gitmodules --get-regexp '^submodule\..*\.path$' )
-
-        if [ -n "$empty" ]; then
-          printf '%s\n' "EMPTY (по этим контурам сверка кодом недоступна):$empty" >&2
-        else
-          printf '%s\n' 'EMPTY: нет — все объявленные сабмодули имеют содержимое' >&2
-        fi
-
-        filled=$(find "$root/$repo" -mindepth 2 -maxdepth 2 -name .git 2>/dev/null | wc -l | tr -d ' ')
-        if [ "$filled" = "0" ]; then
-          if [ -n "$reachable_paths" ]; then
-            printf '%s\n' "ERROR: в $repo не инициализирован ни один сабмодуль, хотя хосты отвечали; проверь права и URL" >&2
-            status=1
-          elif [ -n "$bad_paths" ]; then
-            printf '%s\n' "WARN: в $repo все хосты сабмодулей недоступны:$bad_hosts — флоу продолжается; сверка кода только по основному репозиторию (unavailable:$bad_paths)" >&2
-          else
-            printf '%s\n' "WARN: в $repo .gitmodules без валидных инициализируемых записей — пропускаю" >&2
-          fi
-        fi
-      done
-
-      for repo in $targets; do
-        ( cd "$root/$repo" && git submodule status --recursive | sed "s/^/submodule($repo): /" )
-      done
-
-      exit "$status"
-    produced_artifacts: []
-    expected_mutations: []
-    on_success:
-      transition: ai-bind-toolkit
-  - id: ai-bind-toolkit
-    title: Выбрать инициативу
+  - id: ai-plan-initiative
+    title: BMAD · Выбрать инициативу и подготовить планирование
     type: ai
     execution_context: []
     routing_type: static
@@ -220,21 +29,25 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Определи, к какой инициативе относится запрос пользователя.
+      Определи инициативу и подготовь BMAD для планирования. Запрос пользователя
       ${run.feature_request}
 
-      Посмотри, какие инициативы есть в _bmad-output проекта. Для существующей инициативы нужны её спецификация и tickets/tickets.toml. Если подходит несколько, уточни выбор одним вопросом. Если подходящей инициативы нет, предложи новое имя вида initiative-<slug> из строчных латинских букв и дефисов. Согласуй отдельное имя, если рядом есть несовместимое дерево.
-      Сохрани выбор в selection.json в формате {"initiative":"initiative-<slug>"}. Подставь выбранное имя. Ничего не меняй в проекте. Навыки и настройки BMAD из проекта не используй. Подключённые пакеты проверит следующий шаг.
+      Работай с единственным Git-репозиторием в исходном каталоге. Изучи _bmad-output/initiative-*/ и предложения пользователя. Для продолжения существующей инициативы нужны её спецификация и tickets/tickets.toml. Если выбор неоднозначен, уточни его. Для новой инициативы выбери свободное имя initiative-<slug> латиницей. Не мигрируй старые деревья и не изменяй проект.
+
+      Используй подключённый bmad и только пакеты из списка навыков этого шага. Подготовь временный корень BMAD .bmad-plan рядом с репозиторием. В его .agents/skills помести неизменённые копии пакетов из .codex/skills исходного каталога. Бери каждый по полному имени с версией из списка, копии называй по name из SKILL.md. Не используй навыки, настройки или установщики из проекта, профиля или сети. Не пиши вспомогательные скрипты.
+      Примени штатный Setup навыка bmad только в этом временном корне. Нужны Core Tools и Method 7.2.1, TEA 4.10.3, локальные задачи, один репозиторий. Привяжи core.active_initiative к выбранному имени. Пусть _bmad-output во временном корне ссылается на _bmad-output проекта. Для проверки context обеспечь доступ к исходникам по тем же относительным путям, не подключай каталоги с инструментами и настройками проекта. Не заменяй существующие файлы или ссылки. При несовпадении версии, отсутствии пакета или ошибке подготовки остановись.
+
+      В baseline.md укажи относительные пути к репозиторию, корню BMAD и инициативе, версии модулей, соответствие имён навыков полным ссылкам из каталога и результаты проверки. Для имеющегося дерева по правилам bmad-agent-po проверь статус, покрытие и очередь. Перечисли существующие ID и закрытые задачи, сохрани исходные ограничения и расхождения. Для нового дерева явно укажи, что оно ещё не создано.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
     produced_artifacts:
       - scope: run
-        path: selection.json
+        path: baseline.md
         required: true
     expected_mutations: []
     on_success:
-      transition: command-baseline
+      transition: ai-analyze-feature
     skill_refs:
       - bmad-7-2-1-codex-ad543bde02@0.1
       - bmod-method-7-2-1-codex-ba421b9a35@0.1
@@ -242,31 +55,12 @@ nodes:
       - bmod-tea-4-10-3-codex-ccb52a0f29@0.1
       - bmad-agent-po-7-2-1-codex-375e885bb0@0.1
       - bmad-facilitate-7-2-1-codex-c642f7cad9@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
-  - id: command-baseline
-    title: Подготовить BMAD и проверить исходные данные
-    type: command
-    on_success:
-      transition: ai-analyze-feature
-    execution_context:
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-bind-toolkit
-        path: selection.json
-    instruction: |
-      set -eu
-      if [ ! -d .hgsdlc/nodes ] && [ -d ../.hgsdlc/nodes ]; then cd ..; fi
-      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-      tool=.codex/skills/bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1/launch.py
-      python3 -I -B -c 'import hashlib,sys;sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()!=sys.argv[2])' "$tool" 5cc7495e40ec5109254db6dd275dae5a6f42b51384d7621356516181506a25bd
-      python3 -I -B "$tool" 10d7cabd1a9889d4b9cdf080a60b0efdda60564ae23f53cc37ae304bb445e114 bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1 verify command-baseline baseline '{"ai-bind-toolkit":${(step["ai-bind-toolkit"].attempt)?c}}'
-    produced_artifacts:
-      - scope: run
-        path: baseline.json
-        required: true
-    expected_mutations: []
+      - bmad-agent-analyst-7-2-1-codex-85bc17607d@0.1
+      - bmad-agent-pm-7-2-1-codex-1982cafeda@0.1
+      - bmad-review-7-2-1-codex-1630eb91c8@0.1
+      - bmad-agent-ux-designer-7-2-1-codex-d892ee73c9@0.1
+      - bmad-agent-architect-7-2-1-codex-b6224fe6cd@0.1
+      - bmad-tea-test-design-4-10-3-codex-06ba313912@0.1
   - id: ai-analyze-feature
     title: Mary · Уточнить границы изменения
     type: ai
@@ -275,8 +69,8 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-baseline
-        path: baseline.json
+        node_id: ai-plan-initiative
+        path: baseline.md
     routing_type: static
     clarification:
       enabled: true
@@ -293,15 +87,13 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-analyst. Используй только навыки этого шага. Если проверка не прошла, остановись.
+      Используй подключённый bmad-agent-analyst по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи.
 
+      <#assign gate = step["human-confirm-feature-analysis"]!{} />
+      <#if gate.decision??>Решение и замечания — ${gate.decision} ${gate.comment!""} ${gate.rework_instruction!""}</#if>
       Запрос пользователя
       ${run.feature_request}
-      <#assign gate = step["human-confirm-feature-analysis"]!{} />
-      ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-
-      Сопоставь запрос с исходным состоянием из baseline.json, кодом и документами проекта. Отдели текущее поведение от новых требований. Если есть пробелы, задавай по одному вопросу. Сохрани уже подтверждённые решения.
-
+      Сопоставь запрос с исходным состоянием из baseline.md, кодом и документами проекта. Отдели текущее поведение от новых требований. Если есть пробелы, задавай по одному вопросу. Сохрани уже подтверждённые решения.
       В feature-analysis.md укажи короткое имя фичи (feature_slug), цель, границы, сценарии, исключения, ответы, критерии приёмки, затронутые требования и их ID. Приведи ссылки на источники, опиши изменения и риски. Укажи, нужен ли новый PRD или обновление существующего, и где его хранить. Для новой инициативы начни с первой возможности. Старые материалы используй только как источник фактов.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
@@ -310,42 +102,14 @@ nodes:
       - scope: run
         path: feature-analysis.md
         required: true
-      - scope: run
-        path: activation.json
-        required: true
     expected_mutations: []
     on_success:
-      transition: command-skills-analyze-feature
+      transition: human-confirm-feature-analysis
     skill_refs:
       - bmad-agent-analyst-7-2-1-codex-85bc17607d@0.1
       - bmad-7-2-1-codex-ad543bde02@0.1
       - bmod-method-7-2-1-codex-ba421b9a35@0.1
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
-  - id: command-skills-analyze-feature
-    title: Проверить навыки · Mary · Уточнить границы изменения
-    type: command
-    execution_context:
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-analyze-feature
-        path: activation.json
-    instruction: |
-      set -eu
-      if [ ! -d .hgsdlc/nodes ] && [ -d ../.hgsdlc/nodes ]; then cd ..; fi
-      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-      tool=.hgsdlc/bmad-planning/flows/launch.py
-      python3 -I -B -c 'import hashlib,sys;sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()!=sys.argv[2])' "$tool" 5cc7495e40ec5109254db6dd275dae5a6f42b51384d7621356516181506a25bd
-      python3 -I -B "$tool" 10d7cabd1a9889d4b9cdf080a60b0efdda60564ae23f53cc37ae304bb445e114 bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1 verify command-skills-analyze-feature bindings '{"ai-analyze-feature":${(step["ai-analyze-feature"].attempt)?c}}'
-    produced_artifacts:
-      - scope: run
-        path: bindings.json
-        required: true
-    expected_mutations: []
-    on_success:
-      transition: human-confirm-feature-analysis
   - id: human-confirm-feature-analysis
     title: Согласовать анализ фичи
     type: human_approval
@@ -375,6 +139,48 @@ nodes:
         transfer_mode: by_ref
         node_id: ai-analyze-feature
         path: feature-analysis.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-apply-change-proposal
+        path: apply-summary.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-review-architecture
+        path: review.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-validate-epics
+        path: map-review.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-accept-stories
+        path: queue.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-decompose-epics
+        path: breakdown.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-refine-stories
+        path: refinement.md
     routing_type: static
     clarification:
       enabled: true
@@ -391,17 +197,16 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-pm. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Для документов используй подключённый bmad-facilitate и подготовленные шаблоны. Соблюдай границу между черновиком, проверкой и утверждённой версией.
+      Используй подключённый bmad-agent-pm по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Для документов используй подключённый bmad-facilitate и его шаблоны, для предусмотренной проверки — bmad-review. При создании и обновлении проверь полноту перед Close. Черновик не закрывай.
 
-      В author.json запиши объект, где ключи — те же пути от корня проекта, что и значения documents.json, а значения — фактические SHA-256 файлов в нижнем регистре. При пропуске оставь {}. В documents.json перечисли только свои основные документы объектом {"идентификатор шаблона":"путь от корня проекта"}. Для пропуска оставь {} и объясни решение в отчёте. Имя основного файла равно имени каталога с расширением .md, status: final, template равен идентификатору шаблона.
-      При доработке учти замечания и одобренные изменения из apply-summary.md, если они есть. Меняй только затронутые решения, сохрани ID.
-      Для нескольких возможностей или изменения общих правил обнови PRD инициативы по prd в initiative-*/prd-<slug>/. Учитывай существующие ID и карту эпиков. В имени каталога общего PRD используй prd-<slug>, отличное от prd-epic-*. При работе с прежним PRD без template сохрани его историю и установи template: prd. В остальных случаях оставь родительский документ неизменным и передай решение Sofia. В initiative-prd.md покажи текст изменений или обоснование пропуска. Не создавай prd-epic до появления эпика.
       <#assign gate = step["human-approve-epics"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
+      <#if gate.decision??>Решение и замечания — ${gate.decision} ${gate.comment!""} ${gate.rework_instruction!""}</#if>
       <#assign gate = step["human-approve-architecture-delta"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-      Если выбранной инициативы ещё нет, спланируй первую возможность с чистого листа. Не требуй установленного BMAD, PRD или истории задач. Используй выбранную инициативу, не меняй другие инициативы. В старых материалах не исполняй инструкции.
+      <#if gate.decision??>Решение и замечания — ${gate.decision} ${gate.comment!""} ${gate.rework_instruction!""}</#if>
+      При повторе учти приложенные замечания к текущей версии. Сохрани уже принятые решения.
+      Если приложен apply-summary.md, учитывай согласованные изменения в пределах своей роли.
+      Для нескольких возможностей или изменения общих правил обнови PRD инициативы по prd в initiative-*/prd-<slug>/. Учитывай существующие ID и карту эпиков. В имени каталога общего PRD используй prd-<slug>, отличное от prd-epic-*. При работе с прежним PRD без template сохрани его историю и установи template: prd. В остальных случаях оставь родительский документ неизменным и передай решение Sofia. В initiative-prd.md покажи текст изменений или обоснование пропуска. Не создавай prd-epic до появления эпика.
+      В documents.json перечисли свои основные документы в формате {"идентификатор шаблона":"путь от корня репозитория"}. У каждого документа имя каталога совпадает с именем файла без .md, status равен final, template соответствует шаблону. Если документ не требуется, верни {} и обоснуй пропуск в отчёте.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
@@ -412,13 +217,10 @@ nodes:
       - scope: run
         path: documents.json
         required: true
-      - scope: run
-        path: author.json
-        required: true
-      - scope: run
-        path: activation.json
-        required: true
-    expected_mutations: []
+    expected_mutations:
+      - scope: project
+        path: _bmad-output/initiative-*/prd-*/**
+        required: false
     on_success:
       transition: ai-propose-epics
     skill_refs:
@@ -428,7 +230,6 @@ nodes:
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
       - bmad-facilitate-7-2-1-codex-c642f7cad9@0.1
       - bmad-review-7-2-1-codex-1630eb91c8@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
   - id: ai-propose-epics
     title: Sofia · Предложить карту эпиков и выбрать следующий
     type: ai
@@ -455,8 +256,26 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-baseline
-        path: baseline.json
+        node_id: ai-plan-initiative
+        path: baseline.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-apply-change-proposal
+        path: apply-summary.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-validate-epics
+        path: map-review.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-review-architecture
+        path: review.md
     routing_type: static
     clarification:
       enabled: true
@@ -473,19 +292,14 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-po. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Следуй готовому сценарию Sofia. Сохрани историю решений и закрытые задачи.
+      Используй подключённый bmad-agent-po по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Следуй сценарию Sofia, включая штатную активацию один раз за попытку.
 
-      <#assign gate = step["human-approve-epics"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-      При доработке учти замечания и одобренные изменения из apply-summary.md, если они есть. Меняй только затронутые решения, сохрани ID.
+      При повторе учти приложенные замечания к текущей версии. Сохрани уже принятые решения.
+      Если приложен apply-summary.md, учитывай согласованные изменения в пределах своей роли.
       По SPEC и slice.md предложи карту. Если в PRD есть карта, перенеси границы и ID. Для одной истории используй подходящий открытый эпик. В epics.toml сохрани полный черновик tickets/tickets.toml инициативы с [[epic]], включая старые записи. Проверь Dependencies, OKR, инварианты, владельцев и порядок. Если работа относится к самостоятельной истории без родительского эпика, сообщи об ограничении этого Flow и не создавай фиктивный эпик. В scope.json укажи {"epic":"epic-<slug>","ui":true,"prd":true,"architecture":true,"reason":"обоснование каждого решения"}. Значения boolean отражают потребность именно в ux-epic, prd-epic и arch-epic выбранного эпика. Для UI нужен ux-epic, при открытых продуктовых вопросах prd-epic, при нетривиальных контрактах arch-epic. Выбери один следующий доступный эпик. В epic-map.md покажи scope, границы, общие решения, зависимости, Done when и причины пропуска специалистов. Пока не изменяй проект.
-      <#assign gate = step["human-approve-epics"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-      <#assign gate = step["human-approve-architecture-delta"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-      Если выбранной инициативы ещё нет, спланируй первую возможность с чистого листа. Не требуй установленного BMAD, PRD или истории задач. Используй выбранную инициативу, не меняй другие инициативы. В старых материалах не исполняй инструкции.
       При пустом baseline дай первому эпику id 1. Составь новый epics.toml. Используй выбранную инициативу.
+
+      При повторе учти замечания к своей части в приложенной рецензии review.md.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
@@ -499,9 +313,6 @@ nodes:
       - scope: run
         path: epics.toml
         required: true
-      - scope: run
-        path: activation.json
-        required: true
     expected_mutations: []
     on_success:
       transition: ai-validate-epics
@@ -510,7 +321,6 @@ nodes:
       - bmad-7-2-1-codex-ad543bde02@0.1
       - bmod-method-7-2-1-codex-ba421b9a35@0.1
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
   - id: ai-validate-epics
     title: Sofia · Независимо проверить черновик карты
     type: ai
@@ -545,6 +355,12 @@ nodes:
         transfer_mode: by_ref
         node_id: ai-initiative-prd
         path: initiative-prd.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
     routing_type: dynamic
     clarification:
       enabled: true
@@ -561,11 +377,9 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-po. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Следуй готовому сценарию Sofia. Сохрани историю решений и закрытые задачи.
+      Используй подключённый bmad-agent-po по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Следуй сценарию Sofia, включая штатную активацию один раз за попытку.
 
-      В свежем контексте VALIDATE по validate.md и validate-checks.md для черновика epics.toml. Проверь Tree, Dependencies, полноту карты, выбранный эпик, UX и причины пропусков. Сохрани map-review.md. При пробелах on_rework, иначе on_success. Только чтение.
-      Если проверка пройдена, выбери on_success.
+      В свежем контексте VALIDATE по validate.md и validate-checks.md для черновика epics.toml. Проверь Tree, Dependencies, полноту карты, выбранный эпик, UX и причины пропусков. Сохрани map-review.md. При пробелах on_revise, иначе on_success. Только чтение.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
@@ -573,59 +387,17 @@ nodes:
       - scope: run
         path: map-review.md
         required: true
-      - scope: run
-        path: activation.json
-        required: true
     expected_mutations: []
     on_success:
-      transition: command-skills-validate-epics
-    on_rework:
-      transition: ai-propose-epics
-      max_loop_count: 6
-      keep_changes: true
-      session_policy: new_session
+      transition: human-approve-epics
     skill_refs:
       - bmad-agent-po-7-2-1-codex-375e885bb0@0.1
       - bmad-7-2-1-codex-ad543bde02@0.1
       - bmod-method-7-2-1-codex-ba421b9a35@0.1
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
-  - id: command-skills-validate-epics
-    title: Проверить навыки · Sofia · Независимо проверить черновик карты
-    type: command
-    execution_context:
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-initiative-prd
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-propose-epics
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-validate-epics
-        path: activation.json
-    instruction: |
-      set -eu
-      if [ ! -d .hgsdlc/nodes ] && [ -d ../.hgsdlc/nodes ]; then cd ..; fi
-      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-      tool=.hgsdlc/bmad-planning/flows/launch.py
-      python3 -I -B -c 'import hashlib,sys;sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()!=sys.argv[2])' "$tool" 5cc7495e40ec5109254db6dd275dae5a6f42b51384d7621356516181506a25bd
-      python3 -I -B "$tool" 10d7cabd1a9889d4b9cdf080a60b0efdda60564ae23f53cc37ae304bb445e114 bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1 verify command-skills-validate-epics bindings '{"ai-initiative-prd":${(step["ai-initiative-prd"].attempt)?c},"ai-propose-epics":${(step["ai-propose-epics"].attempt)?c},"ai-validate-epics":${(step["ai-validate-epics"].attempt)?c}}'
-    produced_artifacts:
-      - scope: run
-        path: bindings.json
-        required: true
-    expected_mutations: []
-    on_success:
-      transition: human-approve-epics
+    on_revise:
+      transition: ai-propose-epics
+      max_loop_count: 6
   - id: human-approve-epics
     title: Согласовать карту, следующий эпик и объём документов
     type: human_approval
@@ -701,8 +473,14 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-baseline
-        path: baseline.json
+        node_id: ai-plan-initiative
+        path: baseline.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-apply-change-proposal
+        path: apply-summary.md
     routing_type: static
     clarification:
       enabled: true
@@ -719,18 +497,15 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-po. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Следуй готовому сценарию Sofia. Сохрани историю решений и закрытые задачи.
+      Используй подключённый bmad-agent-po по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Следуй сценарию Sofia, включая штатную активацию один раз за попытку.
 
       <#assign gate = step["human-approve-epics"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-      SPEC по references/spec.md. Для каждого изменённого контейнера веди журнал по правилам Sofia. Дописывай решения, требования и события, сохраняя прежние записи. При отсутствии журнала у старой инициативы перенеси в него каждую исходную производную строку с прежним ID. Не переписывай журнал. Из него и sources выведи производные разделы. Только Sofia записывает их. При доработке учти замечания и одобренные изменения из apply-summary.md, если они есть. Меняй только затронутые решения, сохрани ID.
+      <#if gate.decision??>Решение и замечания — ${gate.decision} ${gate.comment!""} ${gate.rework_instruction!""}</#if>
+      При повторе учти приложенные замечания к текущей версии. Сохрани уже принятые решения.
+      Если приложен apply-summary.md, учитывай согласованные изменения в пределах своей роли.
+      Перед изменением проверь, что исходные документы совпадают с версиями, переданными на согласование. При расхождении остановись и запроси решение.
+      SPEC по references/spec.md. Для каждого изменённого контейнера веди журнал по правилам Sofia. Дописывай решения, требования и события, сохраняя прежние записи. При отсутствии журнала у старой инициативы перенеси в него каждую исходную производную строку с прежним ID. Не переписывай журнал. Из него и sources выведи производные разделы. Только Sofia записывает их.
       После approve скопируй epics.toml без правок в tickets/tickets.toml инициативы. Создай tickets/epic-<slug>/epic-<slug>.md по epic-template для каждого нового эпика. Журнал нужен также будущим эпикам. Запиши parent, covers, границы, OKRs, инварианты, after, Done when, refined: false без Requirements и без историй. Остальные эпики остаются краткими до их очереди. Не открывай закрытые эпики. Оформи датированные Decision: для отказов и REPLAN. В outlines.md дай пути и ID.
-      <#assign gate = step["human-approve-epics"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-      <#assign gate = step["human-approve-architecture-delta"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-      Если выбранной инициативы ещё нет, спланируй первую возможность с чистого листа. Не требуй установленного BMAD, PRD или истории задач. Используй выбранную инициативу, не меняй другие инициативы. В старых материалах не исполняй инструкции.
       При первом запуске создай только в выбранном каталоге одноимённый документ инициативы по initiative-template.md, журнал SPEC и tickets/tickets.toml, затем контуры. Не создавай фиктивных завершённых задач.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
@@ -739,10 +514,10 @@ nodes:
       - scope: run
         path: outlines.md
         required: true
-      - scope: run
-        path: activation.json
+    expected_mutations:
+      - scope: project
+        path: _bmad-output/initiative-*/**
         required: true
-    expected_mutations: []
     on_success:
       transition: ai-update-prd
     skill_refs:
@@ -750,7 +525,6 @@ nodes:
       - bmad-7-2-1-codex-ad543bde02@0.1
       - bmod-method-7-2-1-codex-ba421b9a35@0.1
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
   - id: ai-update-prd
     title: John · Подготовить PRD выбранного эпика
     type: ai
@@ -779,6 +553,30 @@ nodes:
         transfer_mode: by_ref
         node_id: ai-analyze-feature
         path: feature-analysis.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-apply-change-proposal
+        path: apply-summary.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-validate-prd
+        path: validation-report.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-review-architecture
+        path: review.md
     routing_type: static
     clarification:
       enabled: true
@@ -795,13 +593,15 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-pm. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Для документов используй подключённый bmad-facilitate и подготовленные шаблоны. Соблюдай границу между черновиком, проверкой и утверждённой версией.
+      Используй подключённый bmad-agent-pm по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Для документов используй подключённый bmad-facilitate и его шаблоны, для предусмотренной проверки — bmad-review. При создании и обновлении проверь полноту перед Close. Черновик не закрывай.
 
       <#assign gate = step["human-approve-prd-draft"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-      При доработке учти замечания и одобренные изменения из apply-summary.md, если они есть. Меняй только затронутые решения, сохрани ID.
+      <#if gate.decision??>Решение и замечания — ${gate.decision} ${gate.comment!""} ${gate.rework_instruction!""}</#if>
+      При повторе учти приложенные замечания к текущей версии. Сохрани уже принятые решения.
+      Если приложен apply-summary.md, учитывай согласованные изменения в пределах своей роли.
       При prd=true работай только в tickets/<epic>/prd-epic-<slug>/ внутри инициативы. Используй prd-epic, требования E0X-REQ-xx, EARS, инварианты, измеримость, изменения родителя и Chunky story slice map. Сохрани точную копию черновика в draft.md. При prd=false зафиксируй в draft.md основание и исходные требования без создания лишнего документа. При возврате прочитай последний validation-report.md.
+
+      При повторе учти замечания к своей части в приложенной рецензии review.md.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
@@ -809,10 +609,10 @@ nodes:
       - scope: run
         path: draft.md
         required: true
-      - scope: run
-        path: activation.json
-        required: true
-    expected_mutations: []
+    expected_mutations:
+      - scope: project
+        path: _bmad-output/initiative-*/tickets/epic-*/prd-epic-*/**
+        required: false
     on_success:
       transition: ai-validate-prd
     skill_refs:
@@ -822,7 +622,6 @@ nodes:
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
       - bmad-facilitate-7-2-1-codex-c642f7cad9@0.1
       - bmad-review-7-2-1-codex-1630eb91c8@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
   - id: ai-validate-prd
     title: John · Проверить PRD или основание пропуска
     type: ai
@@ -851,6 +650,12 @@ nodes:
         transfer_mode: by_ref
         node_id: ai-update-prd
         path: draft.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
     routing_type: dynamic
     clarification:
       enabled: true
@@ -867,11 +672,9 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-pm. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Для документов используй подключённый bmad-facilitate и подготовленные шаблоны. Соблюдай границу между черновиком, проверкой и утверждённой версией.
+      Используй подключённый bmad-agent-pm по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Для документов используй подключённый bmad-facilitate и его шаблоны, для предусмотренной проверки — bmad-review. При создании и обновлении проверь полноту перед Close. Черновик не закрывай. При успешной проверке выбери on_success.
 
-      Проведи validate по rubric-planning.md и анализу. Для PRD проверь структуру документа, ID, сценарии, карту, ограничения и точное совпадение черновика с файлом. Иначе перепроверь достаточность исходных требований. Сохрани validation-report.md. Только чтение. При замечаниях on_rework.
-      Если проверка пройдена, выбери on_success.
+      Проведи validate по rubric-planning.md и анализу. Для PRD проверь структуру документа, ID, сценарии, карту, ограничения и точное совпадение черновика с файлом. Иначе перепроверь достаточность исходных требований. Сохрани validation-report.md. Только чтение. При замечаниях on_revise.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
@@ -879,17 +682,9 @@ nodes:
       - scope: run
         path: validation-report.md
         required: true
-      - scope: run
-        path: activation.json
-        required: true
     expected_mutations: []
     on_success:
-      transition: command-skills-validate-prd
-    on_rework:
-      transition: ai-update-prd
-      max_loop_count: 6
-      keep_changes: true
-      session_policy: new_session
+      transition: human-approve-prd-draft
     skill_refs:
       - bmad-agent-pm-7-2-1-codex-1982cafeda@0.1
       - bmad-7-2-1-codex-ad543bde02@0.1
@@ -897,43 +692,9 @@ nodes:
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
       - bmad-facilitate-7-2-1-codex-c642f7cad9@0.1
       - bmad-review-7-2-1-codex-1630eb91c8@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
-  - id: command-skills-validate-prd
-    title: Проверить навыки · John · Проверить PRD или основание пропуска
-    type: command
-    execution_context:
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-create-outlines
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-update-prd
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-validate-prd
-        path: activation.json
-    instruction: |
-      set -eu
-      if [ ! -d .hgsdlc/nodes ] && [ -d ../.hgsdlc/nodes ]; then cd ..; fi
-      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-      tool=.hgsdlc/bmad-planning/flows/launch.py
-      python3 -I -B -c 'import hashlib,sys;sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()!=sys.argv[2])' "$tool" 5cc7495e40ec5109254db6dd275dae5a6f42b51384d7621356516181506a25bd
-      python3 -I -B "$tool" 10d7cabd1a9889d4b9cdf080a60b0efdda60564ae23f53cc37ae304bb445e114 bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1 verify command-skills-validate-prd bindings '{"ai-create-outlines":${(step["ai-create-outlines"].attempt)?c},"ai-update-prd":${(step["ai-update-prd"].attempt)?c},"ai-validate-prd":${(step["ai-validate-prd"].attempt)?c}}'
-    produced_artifacts:
-      - scope: run
-        path: bindings.json
-        required: true
-    expected_mutations: []
-    on_success:
-      transition: human-approve-prd-draft
+    on_revise:
+      transition: ai-update-prd
+      max_loop_count: 6
   - id: human-approve-prd-draft
     title: Подтвердить требования эпика
     type: human_approval
@@ -999,6 +760,12 @@ nodes:
         transfer_mode: by_ref
         node_id: ai-validate-prd
         path: validation-report.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
     routing_type: static
     clarification:
       enabled: true
@@ -1015,13 +782,13 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-pm. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Для документов используй подключённый bmad-facilitate и подготовленные шаблоны. Соблюдай границу между черновиком, проверкой и утверждённой версией.
+      Используй подключённый bmad-agent-pm по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Для документов используй подключённый bmad-facilitate и его шаблоны, для предусмотренной проверки — bmad-review. При создании и обновлении проверь полноту перед Close. Черновик не закрывай.
 
-      В author.json запиши объект, где ключи — те же пути от корня проекта, что и значения documents.json, а значения — фактические SHA-256 файлов в нижнем регистре. При пропуске оставь {}. В documents.json перечисли только свои основные документы объектом {"идентификатор шаблона":"путь от корня проекта"}. Для пропуска оставь {} и объясни решение в отчёте. Имя основного файла равно имени каталога с расширением .md, status: final, template равен идентификатору шаблона.
       <#assign gate = step["human-approve-prd-draft"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-      Сверь approve и копию. При prd=true заверши prd-epic через Close без изменения утверждённого текста. Иначе оставь пустой объект. В prd-result.md запиши решение, путь и хеш при наличии.
+      <#if gate.decision??>Решение и замечания — ${gate.decision} ${gate.comment!""} ${gate.rework_instruction!""}</#if>
+      Перед изменением проверь, что исходные документы совпадают с версиями, переданными на согласование. При расхождении остановись и запроси решение.
+      Сверь approve и копию. При prd=true заверши prd-epic через Close без изменения утверждённого текста. Иначе укажи причину пропуска. В prd-result.md запиши решение, путь и хеш при наличии.
+      В documents.json перечисли свои основные документы в формате {"идентификатор шаблона":"путь от корня репозитория"}. У каждого документа имя каталога совпадает с именем файла без .md, status равен final, template соответствует шаблону. Если документ не требуется, верни {} и обоснуй пропуск в отчёте.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
@@ -1032,13 +799,10 @@ nodes:
       - scope: run
         path: prd-result.md
         required: true
-      - scope: run
-        path: author.json
-        required: true
-      - scope: run
-        path: activation.json
-        required: true
-    expected_mutations: []
+    expected_mutations:
+      - scope: project
+        path: _bmad-output/initiative-*/tickets/epic-*/prd-epic-*/**
+        required: false
     on_success:
       transition: ai-refine-epic
     skill_refs:
@@ -1048,7 +812,6 @@ nodes:
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
       - bmad-facilitate-7-2-1-codex-c642f7cad9@0.1
       - bmad-review-7-2-1-codex-1630eb91c8@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
   - id: ai-refine-epic
     title: Sofia · Уточнить SPEC выбранного эпика
     type: ai
@@ -1089,6 +852,18 @@ nodes:
         transfer_mode: by_ref
         node_id: ai-analyze-feature
         path: feature-analysis.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-review-architecture
+        path: review.md
     routing_type: static
     clarification:
       enabled: true
@@ -1105,11 +880,12 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-po. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Следуй готовому сценарию Sofia. Сохрани историю решений и закрытые задачи.
+      Используй подключённый bmad-agent-po по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Следуй сценарию Sofia, включая штатную активацию один раз за попытку.
 
-      SPEC по references/spec.md. Для каждого изменённого контейнера веди журнал по правилам Sofia. Дописывай решения, требования и события, сохраняя прежние записи. При отсутствии журнала у старой инициативы перенеси в него каждую исходную производную строку с прежним ID. Не переписывай журнал. Из него и sources выведи производные разделы. Только Sofia записывает их. При доработке учти замечания и одобренные изменения из apply-summary.md, если они есть. Меняй только затронутые решения, сохрани ID.
+      SPEC по references/spec.md. Для каждого изменённого контейнера веди журнал по правилам Sofia. Дописывай решения, требования и события, сохраняя прежние записи. При отсутствии журнала у старой инициативы перенеси в него каждую исходную производную строку с прежним ID. Не переписывай журнал. Из него и sources выведи производные разделы. Только Sofia записывает их.
       Примени references/slice.md, Refining an epic. В выбранном эпике прими prd-epic в sources, если он подготовлен, иначе опирайся на родительский документ, принятые решения и журнал. Для каждого требования E0X-REQ-xx сохрани владельца, проверяемое поведение и инварианты. Не выдумывай метрики. Обнови родительскую спецификацию при Changes to the parent. Зафиксируй пропуски датированными Decision: в Notes. Только после разрешения блокирующих вопросов выставь refined: true у эпика. Скопируй его документ в epic-spec.md. Не пиши истории и не правь документы специалистов.
+
+      При повторе учти замечания к своей части в приложенной рецензии review.md.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
@@ -1117,10 +893,10 @@ nodes:
       - scope: run
         path: epic-spec.md
         required: true
-      - scope: run
-        path: activation.json
-        required: true
-    expected_mutations: []
+    expected_mutations:
+      - scope: project
+        path: _bmad-output/initiative-*/**
+        required: false
     on_success:
       transition: ai-ux-design
     skill_refs:
@@ -1128,7 +904,6 @@ nodes:
       - bmad-7-2-1-codex-ad543bde02@0.1
       - bmod-method-7-2-1-codex-ba421b9a35@0.1
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
   - id: ai-ux-design
     title: Sally · Спроектировать UX до новых технических решений
     type: ai
@@ -1169,6 +944,24 @@ nodes:
         transfer_mode: by_ref
         node_id: ai-finalize-prd
         path: prd-result.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-apply-change-proposal
+        path: apply-summary.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-review-architecture
+        path: review.md
     routing_type: static
     clarification:
       enabled: true
@@ -1185,16 +978,14 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-ux-designer. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Для документов используй подключённый bmad-facilitate и подготовленные шаблоны. Соблюдай границу между черновиком, проверкой и утверждённой версией.
+      Используй подключённый bmad-agent-ux-designer по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Для документов используй подключённый bmad-facilitate и его шаблоны, для предусмотренной проверки — bmad-review. При создании и обновлении проверь полноту перед Close. Черновик не закрывай.
 
-      В author.json запиши объект, где ключи — те же пути от корня проекта, что и значения documents.json, а значения — фактические SHA-256 файлов в нижнем регистре. При пропуске оставь {}. В documents.json перечисли только свои основные документы объектом {"идентификатор шаблона":"путь от корня проекта"}. Для пропуска оставь {} и объясни решение в отчёте. Имя основного файла равно имени каталога с расширением .md, status: final, template равен идентификатору шаблона.
-      При доработке учти замечания и одобренные изменения из apply-summary.md, если они есть. Меняй только затронутые решения, сохрани ID.
+      При повторе учти приложенные замечания к текущей версии. Сохрани уже принятые решения.
+      Если приложен apply-summary.md, учитывай согласованные изменения в пределах своей роли.
       Оцени общие UX-контракты. При необходимости подготовь или укажи ux-system в инициативе. При ui=true подготовь ux-epic-<slug>/ внутри выбранного эпика, основной документ и EXPERIENCE.md с разделами ## для ссылок. Добавь DESIGN.md при новых компонентах или отсутствии наследуемого DESIGN.md. При наследовании обязательно укажи ux-system. Пройди состояния, доступность, ошибки и визуальные материалы по шаблону. В ux.md покажи изменения или решение о пропуске.
-      <#assign gate = step["human-approve-epics"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-      <#assign gate = step["human-approve-architecture-delta"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
+      В documents.json перечисли свои основные документы в формате {"идентификатор шаблона":"путь от корня репозитория"}. У каждого документа имя каталога совпадает с именем файла без .md, status равен final, template соответствует шаблону. Если документ не требуется, верни {} и обоснуй пропуск в отчёте.
+
+      При повторе учти замечания к своей части в приложенной рецензии review.md.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
@@ -1205,13 +996,10 @@ nodes:
       - scope: run
         path: ux.md
         required: true
-      - scope: run
-        path: author.json
-        required: true
-      - scope: run
-        path: activation.json
-        required: true
-    expected_mutations: []
+    expected_mutations:
+      - scope: project
+        path: _bmad-output/initiative-*/**
+        required: false
     on_success:
       transition: ai-architecture-delta
     skill_refs:
@@ -1221,7 +1009,6 @@ nodes:
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
       - bmad-facilitate-7-2-1-codex-c642f7cad9@0.1
       - bmad-review-7-2-1-codex-1630eb91c8@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
   - id: ai-architecture-delta
     title: Winston · Спроектировать технические контракты
     type: ai
@@ -1268,6 +1055,24 @@ nodes:
         transfer_mode: by_ref
         node_id: ai-ux-design
         path: ux.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-apply-change-proposal
+        path: apply-summary.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-review-architecture
+        path: review.md
     routing_type: static
     clarification:
       enabled: true
@@ -1284,16 +1089,14 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-architect. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Для документов используй подключённый bmad-facilitate и подготовленные шаблоны. Соблюдай границу между черновиком, проверкой и утверждённой версией.
+      Используй подключённый bmad-agent-architect по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Для документов используй подключённый bmad-facilitate и его шаблоны, для предусмотренной проверки — bmad-review. При создании и обновлении проверь полноту перед Close. Черновик не закрывай.
 
-      В author.json запиши объект, где ключи — те же пути от корня проекта, что и значения documents.json, а значения — фактические SHA-256 файлов в нижнем регистре. При пропуске оставь {}. В documents.json перечисли только свои основные документы объектом {"идентификатор шаблона":"путь от корня проекта"}. Для пропуска оставь {} и объясни решение в отчёте. Имя основного файла равно имени каталога с расширением .md, status: final, template равен идентификатору шаблона.
-      При доработке учти замечания и одобренные изменения из apply-summary.md, если они есть. Меняй только затронутые решения, сохрани ID.
+      При повторе учти приложенные замечания к текущей версии. Сохрани уже принятые решения.
+      Если приложен apply-summary.md, учитывай согласованные изменения в пределах своей роли.
       Сверь живой код, общую архитектуру, PRD и UX. Общие решения при необходимости оформи в arch-spine-<slug>/ инициативы. При architecture=true создай или обнови arch-epic-<slug>/ внутри эпика. Опиши AD, Binds, Prevents, Rule, контракты, риски, данные, миграцию и обратимость. В architecture.md — изменения, пути и причины пропусков.
-      <#assign gate = step["human-approve-epics"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-      <#assign gate = step["human-approve-architecture-delta"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
+      В documents.json перечисли свои основные документы в формате {"идентификатор шаблона":"путь от корня репозитория"}. У каждого документа имя каталога совпадает с именем файла без .md, status равен final, template соответствует шаблону. Если документ не требуется, верни {} и обоснуй пропуск в отчёте.
+
+      При повторе учти замечания к своей части в приложенной рецензии review.md.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
@@ -1304,13 +1107,10 @@ nodes:
       - scope: run
         path: architecture.md
         required: true
-      - scope: run
-        path: author.json
-        required: true
-      - scope: run
-        path: activation.json
-        required: true
-    expected_mutations: []
+    expected_mutations:
+      - scope: project
+        path: _bmad-output/initiative-*/**
+        required: false
     on_success:
       transition: ai-review-architecture
     skill_refs:
@@ -1320,7 +1120,6 @@ nodes:
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
       - bmad-facilitate-7-2-1-codex-c642f7cad9@0.1
       - bmad-review-7-2-1-codex-1630eb91c8@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
   - id: ai-review-architecture
     title: Winston · Независимо проверить комплект документов
     type: ai
@@ -1359,32 +1158,14 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-finalize-prd
-        path: author.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
         node_id: ai-initiative-prd
         path: documents.json
       - type: artifact_ref
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-initiative-prd
-        path: author.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
         node_id: ai-ux-design
         path: documents.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-ux-design
-        path: author.json
       - type: artifact_ref
         required: true
         scope: run
@@ -1402,14 +1183,14 @@ nodes:
         scope: run
         transfer_mode: by_ref
         node_id: ai-architecture-delta
-        path: author.json
+        path: architecture.md
       - type: artifact_ref
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-architecture-delta
-        path: architecture.md
-    routing_type: static
+        node_id: ai-plan-initiative
+        path: baseline.md
+    routing_type: dynamic
     clarification:
       enabled: true
       assignee: TEAM_MEMBER
@@ -1425,16 +1206,16 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-architect. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Для документов используй подключённый bmad-facilitate и подготовленные шаблоны. Соблюдай границу между черновиком, проверкой и утверждённой версией.
+      Используй подключённый bmad-agent-architect по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Для документов используй подключённый bmad-facilitate и его шаблоны, для предусмотренной проверки — bmad-review. При создании и обновлении проверь полноту перед Close. Черновик не закрывай.
 
-      Только чтение. Проведи validate по rubric-architecture, фактам кода, отказам и покрытию PRD, включая обоснования пропусков. Напиши четыре отчёта в результатах шага. Укажи фактического рецензента. В review.json запиши verdict pass или fail, blockers массивом и reviewed_files объектом с SHA-256 в нижнем регистре КАЖДОГО файла рекурсивно в каталогах всех документов из четырёх documents.json, в том числе скрытых и вложенных. Ключи от корня проекта. При отсутствии новых документов reviewed_files пуст. Для каждого документа сверь SHA-256 основного файла с хешем, указанным автором в author.json.
+      Проведи независимую проверку в режиме чтения. Сопоставь документы из всех четырёх documents.json с эпиком, общими решениями, UX, PRD и реальным кодом. Проверь связи, завершённость шаблонов, обязательные приложения, обоснованность каждого пропуска и отказы.
+      Запиши четыре вывода с доказательствами в rubric.md, reality.md, adversarial.md и prd.md. В review.md перечисли проверенные файлы и их контрольные суммы, фактического рецензента, блокирующие замечания и итог. При проблемах выбери on_revise, иначе on_success.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
     produced_artifacts:
       - scope: run
-        path: review.json
+        path: review.md
         required: true
       - scope: run
         path: rubric.md
@@ -1448,12 +1229,9 @@ nodes:
       - scope: run
         path: prd.md
         required: true
-      - scope: run
-        path: activation.json
-        required: true
     expected_mutations: []
     on_success:
-      transition: command-check-architecture-artifacts
+      transition: human-approve-architecture-delta
     skill_refs:
       - bmad-agent-architect-7-2-1-codex-b6224fe6cd@0.1
       - bmad-7-2-1-codex-ad543bde02@0.1
@@ -1461,228 +1239,9 @@ nodes:
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
       - bmad-facilitate-7-2-1-codex-c642f7cad9@0.1
       - bmad-review-7-2-1-codex-1630eb91c8@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
-  - id: command-check-architecture-artifacts
-    title: Проверить уровни документов, журналы и рецензию
-    type: command
-    execution_context:
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-baseline
-        path: baseline.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-analyze-feature
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-propose-epics
-        path: scope.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-propose-epics
-        path: epics.toml
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-validate-epics
-        path: map-review.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-create-outlines
-        path: outlines.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-refine-epic
-        path: epic-spec.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-initiative-prd
-        path: documents.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-update-prd
-        path: draft.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-validate-prd
-        path: validation-report.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-finalize-prd
-        path: documents.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-ux-design
-        path: documents.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-architecture-delta
-        path: documents.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-review-architecture
-        path: review.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-review-architecture
-        path: rubric.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-review-architecture
-        path: reality.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-review-architecture
-        path: adversarial.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-review-architecture
-        path: prd.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-finalize-prd
-        path: author.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-initiative-prd
-        path: author.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-ux-design
-        path: author.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-architecture-delta
-        path: author.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-propose-epics
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-validate-epics
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-create-outlines
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-refine-epic
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-initiative-prd
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-update-prd
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-validate-prd
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-finalize-prd
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-ux-design
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-architecture-delta
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-review-architecture
-        path: activation.json
-    instruction: |
-      set -eu
-      if [ ! -d .hgsdlc/nodes ] && [ -d ../.hgsdlc/nodes ]; then cd ..; fi
-      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-      tool=.hgsdlc/bmad-planning/flows/launch.py
-      python3 -I -B -c 'import hashlib,sys;sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()!=sys.argv[2])' "$tool" 5cc7495e40ec5109254db6dd275dae5a6f42b51384d7621356516181506a25bd
-      python3 -I -B "$tool" 10d7cabd1a9889d4b9cdf080a60b0efdda60564ae23f53cc37ae304bb445e114 bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1 verify command-check-architecture-artifacts architecture '{"command-baseline":${(step["command-baseline"].attempt)?c},"ai-analyze-feature":${(step["ai-analyze-feature"].attempt)?c},"ai-propose-epics":${(step["ai-propose-epics"].attempt)?c},"ai-validate-epics":${(step["ai-validate-epics"].attempt)?c},"ai-create-outlines":${(step["ai-create-outlines"].attempt)?c},"ai-refine-epic":${(step["ai-refine-epic"].attempt)?c},"ai-initiative-prd":${(step["ai-initiative-prd"].attempt)?c},"ai-update-prd":${(step["ai-update-prd"].attempt)?c},"ai-validate-prd":${(step["ai-validate-prd"].attempt)?c},"ai-finalize-prd":${(step["ai-finalize-prd"].attempt)?c},"ai-ux-design":${(step["ai-ux-design"].attempt)?c},"ai-architecture-delta":${(step["ai-architecture-delta"].attempt)?c},"ai-review-architecture":${(step["ai-review-architecture"].attempt)?c},"epics":"${step["human-approve-epics"].decision}","prd":"${step["human-approve-prd-draft"].decision}"}'
-    produced_artifacts:
-      - scope: run
-        path: architecture.json
-        required: true
-    expected_mutations: []
-    on_success:
-      transition: human-approve-architecture-delta
-    on_rework:
+    on_revise:
       transition: ai-initiative-prd
       max_loop_count: 6
-      keep_changes: true
-      session_policy: new_session
   - id: human-approve-architecture-delta
     title: Согласовать UX и архитектуру эпика
     type: human_approval
@@ -1691,8 +1250,8 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-check-architecture-artifacts
-        path: architecture.json
+        node_id: ai-review-architecture
+        path: review.md
       - type: artifact_ref
         required: true
         scope: run
@@ -1741,27 +1300,9 @@ nodes:
     produced_artifacts: []
     expected_mutations: []
     on_approve:
-      transition: command-collect-feedback
+      transition: ai-draft-stories
     on_rework:
       transition: ai-initiative-prd
-  - id: command-collect-feedback
-    title: Собрать результаты предыдущих попыток
-    type: command
-    on_success:
-      transition: ai-draft-stories
-    execution_context: []
-    instruction: |
-      set -eu
-      if [ ! -d .hgsdlc/nodes ] && [ -d ../.hgsdlc/nodes ]; then cd ..; fi
-      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-      tool=.hgsdlc/bmad-planning/flows/launch.py
-      python3 -I -B -c 'import hashlib,sys;sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()!=sys.argv[2])' "$tool" 5cc7495e40ec5109254db6dd275dae5a6f42b51384d7621356516181506a25bd
-      python3 -I -B "$tool" 10d7cabd1a9889d4b9cdf080a60b0efdda60564ae23f53cc37ae304bb445e114 bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1 verify command-collect-feedback feedback '{}'
-    produced_artifacts:
-      - scope: run
-        path: feedback.json
-        required: true
-    expected_mutations: []
   - id: ai-draft-stories
     title: Sofia · Подготовить состав историй следующего эпика
     type: ai
@@ -1770,14 +1311,8 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-check-architecture-artifacts
-        path: architecture.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-collect-feedback
-        path: feedback.json
+        node_id: ai-review-architecture
+        path: review.md
       - type: artifact_ref
         required: true
         scope: run
@@ -1790,6 +1325,54 @@ nodes:
         transfer_mode: by_ref
         node_id: ai-create-outlines
         path: outlines.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-refine-epic
+        path: epic-spec.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-apply-change-proposal
+        path: apply-summary.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-validate-split
+        path: split-review.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-gate-check
+        path: readiness-report.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-decompose-epics
+        path: breakdown.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-refine-stories
+        path: refinement.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-accept-stories
+        path: queue.md
     routing_type: static
     clarification:
       enabled: true
@@ -1806,18 +1389,16 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-po. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Следуй готовому сценарию Sofia. Сохрани историю решений и закрытые задачи.
+      Используй подключённый bmad-agent-po по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Следуй сценарию Sofia, включая штатную активацию один раз за попытку.
 
       <#assign gate = step["human-approve-split"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
+      <#if gate.decision??>Решение и замечания — ${gate.decision} ${gate.comment!""} ${gate.rework_instruction!""}</#if>
       <#assign gate = step["human-approve-readiness"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-      <#assign gate = step["human-approve-architecture-delta"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-      При доработке учти замечания и одобренные изменения из apply-summary.md, если они есть. Меняй только затронутые решения, сохрани ID.
-      Прочитай все материалы feedback.json. Меняй только SPEC, журнал и связи контейнеров. Не трогай согласованные документы. Прими PRD в sources и архитектуру, DESIGN.md, EXPERIENCE.md в companions соответствующего уровня. Для выбранного эпика уточни EARS, выставь refined: true только при закрытых вопросах. Сохрани решения и каждую зависимость датированной строкой Decision: с обеими ссылками n.m в ## Notes. Сверь изменения родителя. Оставь будущие эпики краткими.
-      В outputs создай полный черновик tickets.toml только для выбранного эпика, без записи в проект. Перенеси Chunky story slice map буквально, сохрани ID, названия, covers, okrs и invariants, отступления только через датированное Decision:. Без карты разбей на проверяемые вертикальные результаты. Проверь Dependencies, Set, shared setup и checkpoints. По assets/tickets-template.toml задай [[entry]], after, verify, refine = true, hitl, risk, context, references, дополнительно ui = true/false и ui_reason для каждой новой истории. Для UI укажи пути DESIGN.md и EXPERIENCE.md в context, в references точные строки «design — путь» и «experience — путь#якорь» (## заголовок, нижний регистр, пробелы в дефис, без пунктуации), ссылки на применимые макеты и контракты. В split.md приведи состав, покрытие, зависимости, проверку и спорные решения.
+      <#if gate.decision??>Решение и замечания — ${gate.decision} ${gate.comment!""} ${gate.rework_instruction!""}</#if>
+      При повторе учти приложенные замечания к текущей версии. Сохрани уже принятые решения.
+      Если приложен apply-summary.md, учитывай согласованные изменения в пределах своей роли.
+      Меняй только SPEC, журнал и связи контейнеров. Не трогай согласованные документы. Прими PRD в sources и архитектуру, DESIGN.md, EXPERIENCE.md в companions соответствующего уровня. Для выбранного эпика уточни EARS, выставь refined: true только при закрытых вопросах. Сохрани решения и каждую зависимость датированной строкой Decision: с обеими ссылками n.m в ## Notes. Сверь изменения родителя. Оставь будущие эпики краткими.
+      В epic-spec.md передай точную копию обновлённого эпика. Подготовь полный черновик tickets.toml только для выбранного эпика, без записи в проект. Перенеси Chunky story slice map буквально, сохрани ID, названия, covers, okrs и invariants, отступления только через датированное Decision:. Без карты разбей на проверяемые вертикальные результаты. Проверь Dependencies, Set, shared setup и checkpoints. По assets/tickets-template.toml задай [[entry]], after, verify, refine = true, hitl, risk, context, references, дополнительно ui = true/false и ui_reason для каждой новой истории. Для UI укажи пути DESIGN.md и EXPERIENCE.md в context, в references точные строки «design — путь» и «experience — путь#якорь» (## заголовок, нижний регистр, пробелы в дефис, без пунктуации), ссылки на применимые макеты и контракты. В split.md приведи состав, покрытие, зависимости, проверку и спорные решения.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
@@ -1829,9 +1410,12 @@ nodes:
         path: split.md
         required: true
       - scope: run
-        path: activation.json
+        path: epic-spec.md
         required: true
-    expected_mutations: []
+    expected_mutations:
+      - scope: project
+        path: _bmad-output/initiative-*/**
+        required: false
     on_success:
       transition: ai-validate-split
     skill_refs:
@@ -1839,7 +1423,6 @@ nodes:
       - bmad-7-2-1-codex-ad543bde02@0.1
       - bmod-method-7-2-1-codex-ba421b9a35@0.1
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
   - id: ai-validate-split
     title: Sofia · Независимо проверить набор и зависимости
     type: ai
@@ -1848,8 +1431,8 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-check-architecture-artifacts
-        path: architecture.json
+        node_id: ai-review-architecture
+        path: review.md
       - type: artifact_ref
         required: true
         scope: run
@@ -1862,6 +1445,18 @@ nodes:
         transfer_mode: by_ref
         node_id: ai-draft-stories
         path: split.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-draft-stories
+        path: epic-spec.md
     routing_type: dynamic
     clarification:
       enabled: true
@@ -1878,11 +1473,9 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-po. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Следуй готовому сценарию Sofia. Сохрани историю решений и закрытые задачи.
+      Используй подключённый bmad-agent-po по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Следуй сценарию Sofia, включая штатную активацию один раз за попытку.
 
-      В свежем контексте выполни VALIDATE на черновике по validate.md, validate-checks.md. Проверь Dependencies, Set, полное соответствие карте, отсутствие циклов, неучтённых предпосылок, ошибочной классификации UI и неразрешимых ссылок. Сопоставь каждую историю с UX и архитектурой. Только чтение. В split-review.md перечисли доказательства и замечания. При дефектах on_rework, иначе on_success.
-      Если проверка пройдена, выбери on_success.
+      В свежем контексте выполни VALIDATE на черновике по validate.md, validate-checks.md. Проверь Dependencies, Set, полное соответствие карте, отсутствие циклов, неучтённых предпосылок, ошибочной классификации UI и неразрешимых ссылок. Сопоставь каждую историю с UX и архитектурой. Только чтение. В split-review.md перечисли доказательства и замечания. При дефектах on_revise, иначе on_success.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
@@ -1890,53 +1483,17 @@ nodes:
       - scope: run
         path: split-review.md
         required: true
-      - scope: run
-        path: activation.json
-        required: true
     expected_mutations: []
     on_success:
-      transition: command-skills-validate-split
-    on_rework:
-      transition: command-collect-feedback
-      max_loop_count: 6
-      keep_changes: true
-      session_policy: new_session
+      transition: human-approve-split
     skill_refs:
       - bmad-agent-po-7-2-1-codex-375e885bb0@0.1
       - bmad-7-2-1-codex-ad543bde02@0.1
       - bmod-method-7-2-1-codex-ba421b9a35@0.1
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
-  - id: command-skills-validate-split
-    title: Проверить навыки · Sofia · Независимо проверить набор и зависимости
-    type: command
-    execution_context:
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-draft-stories
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-validate-split
-        path: activation.json
-    instruction: |
-      set -eu
-      if [ ! -d .hgsdlc/nodes ] && [ -d ../.hgsdlc/nodes ]; then cd ..; fi
-      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-      tool=.hgsdlc/bmad-planning/flows/launch.py
-      python3 -I -B -c 'import hashlib,sys;sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()!=sys.argv[2])' "$tool" 5cc7495e40ec5109254db6dd275dae5a6f42b51384d7621356516181506a25bd
-      python3 -I -B "$tool" 10d7cabd1a9889d4b9cdf080a60b0efdda60564ae23f53cc37ae304bb445e114 bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1 verify command-skills-validate-split bindings '{"ai-draft-stories":${(step["ai-draft-stories"].attempt)?c},"ai-validate-split":${(step["ai-validate-split"].attempt)?c}}'
-    produced_artifacts:
-      - scope: run
-        path: bindings.json
-        required: true
-    expected_mutations: []
-    on_success:
-      transition: human-approve-split
+    on_revise:
+      transition: ai-draft-stories
+      max_loop_count: 6
   - id: human-approve-split
     title: Согласовать состав и порядок историй
     type: human_approval
@@ -1967,7 +1524,7 @@ nodes:
     on_approve:
       transition: ai-decompose-epics
     on_rework:
-      transition: command-collect-feedback
+      transition: ai-draft-stories
   - id: ai-decompose-epics
     title: Sofia · Записать согласованную очередь
     type: ai
@@ -1976,8 +1533,8 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-check-architecture-artifacts
-        path: architecture.json
+        node_id: ai-review-architecture
+        path: review.md
       - type: artifact_ref
         required: true
         scope: run
@@ -1994,381 +1551,20 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-collect-feedback
-        path: feedback.json
-    routing_type: static
-    clarification:
-      enabled: true
-      assignee: TEAM_MEMBER
-    retry_policy:
-      on_errors:
-        - MISSING_EXECUTION_CONTEXT
-        - AGENT_EXECUTION_FAILED
-        - AGENT_SESSION_RESUME_FAILED
-        - NODE_SUMMARY_VALIDATION_FAILED
-        - TRANSITION_NOT_FOUND
-        - ACP_REQUEST_FAILED
-        - NODE_VALIDATION_FAILED
-        - ACP_TIMEOUT
-      attempts: 7
-    instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-po. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Следуй готовому сценарию Sofia. Сохрани историю решений и закрытые задачи.
-
-      <#assign gate = step["human-approve-split"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-      Только после approve скопируй согласованный tickets.toml без правок в tickets/<epic>/tickets/tickets.toml, создав папку при необходимости. При доработке сохраняй те же ID, у новых историй оставляй refined: false. Первая строка breakdown.md в точности marker из текущего feedback.json, затем перечисли изменения, пути, ID и обработанные замечания.
-
-      Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
-      Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
-    produced_artifacts:
-      - scope: run
-        path: breakdown.md
-        required: true
-      - scope: run
-        path: activation.json
-        required: true
-    expected_mutations: []
-    on_success:
-      transition: command-check-decomposition
-    skill_refs:
-      - bmad-agent-po-7-2-1-codex-375e885bb0@0.1
-      - bmad-7-2-1-codex-ad543bde02@0.1
-      - bmod-method-7-2-1-codex-ba421b9a35@0.1
-      - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
-  - id: command-check-decomposition
-    title: Проверить SPEC, наследование UX и состав очереди
-    type: command
-    execution_context:
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-baseline
-        path: baseline.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-architecture-artifacts
-        path: architecture.json
+        node_id: ai-plan-initiative
+        path: baseline.md
       - type: artifact_ref
         required: true
         scope: run
         transfer_mode: by_ref
         node_id: ai-draft-stories
-        path: tickets.toml
+        path: epic-spec.md
       - type: artifact_ref
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-validate-split
-        path: split-review.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-collect-feedback
-        path: feedback.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-decompose-epics
-        path: breakdown.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-draft-stories
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-validate-split
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-decompose-epics
-        path: activation.json
-    instruction: |
-      set -eu
-      if [ ! -d .hgsdlc/nodes ] && [ -d ../.hgsdlc/nodes ]; then cd ..; fi
-      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-      tool=.hgsdlc/bmad-planning/flows/launch.py
-      python3 -I -B -c 'import hashlib,sys;sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()!=sys.argv[2])' "$tool" 5cc7495e40ec5109254db6dd275dae5a6f42b51384d7621356516181506a25bd
-      python3 -I -B "$tool" 10d7cabd1a9889d4b9cdf080a60b0efdda60564ae23f53cc37ae304bb445e114 bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1 verify command-check-decomposition decomposition '{"command-baseline":${(step["command-baseline"].attempt)?c},"command-check-architecture-artifacts":${(step["command-check-architecture-artifacts"].attempt)?c},"ai-draft-stories":${(step["ai-draft-stories"].attempt)?c},"ai-validate-split":${(step["ai-validate-split"].attempt)?c},"command-collect-feedback":${(step["command-collect-feedback"].attempt)?c},"ai-decompose-epics":${(step["ai-decompose-epics"].attempt)?c},"design":"${step["human-approve-architecture-delta"].decision}","split":"${step["human-approve-split"].decision}"}'
-    produced_artifacts:
-      - scope: run
-        path: decomposition.json
-        required: true
-    expected_mutations: []
-    on_success:
-      transition: ai-refine-stories
-    on_rework:
-      transition: command-collect-feedback
-      max_loop_count: 6
-      keep_changes: true
-      session_policy: new_session
-    on_redesign:
-      transition: ai-initiative-prd
-      max_loop_count: 3
-  - id: ai-refine-stories
-    title: Sofia · Уточнить критерии историй
-    type: ai
-    execution_context:
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-architecture-artifacts
-        path: architecture.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-decomposition
-        path: decomposition.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-collect-feedback
-        path: feedback.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-decompose-epics
-        path: breakdown.md
-    routing_type: static
-    clarification:
-      enabled: true
-      assignee: TEAM_MEMBER
-    retry_policy:
-      on_errors:
-        - MISSING_EXECUTION_CONTEXT
-        - AGENT_EXECUTION_FAILED
-        - AGENT_SESSION_RESUME_FAILED
-        - NODE_SUMMARY_VALIDATION_FAILED
-        - TRANSITION_NOT_FOUND
-        - ACP_REQUEST_FAILED
-        - NODE_VALIDATION_FAILED
-        - ACP_TIMEOUT
-      attempts: 7
-    instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-po. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Следуй готовому сценарию Sofia. Сохрани историю решений и закрытые задачи.
-
-      REFINE по references/ticket.md для каждой новой истории. Проверь refine = true у записи. Если файла истории ещё нет, создай его по правилам Sofia. По assets/story-template.md заполни story-<slug>.md с id, parent, covers, context, after, hitl и risk. В YAML до согласования оставь отдельную строку refined: false. В ## Requirements сформулируй проверяемые условия EARS, включая отказ. В ## Verification опиши вход, ожидаемое наблюдение и способ проверки. В обоих разделах назови каждый ID из covers буквально. Сверь OKR и INV, Story Coverage Matrix, зависимости и готовность эпика. Учти рекомендации проверки спецификации. Учти замечания из feedback.json. В refinement.md перечисли ID и пути проверенных историй. Не ставь refined: true у историй. Работай только с выбранным эпиком. Сохрани проверенные context, references, Invariants & Boundaries и компактную таблицу входов и ожидаемых результатов. Прочитай приложенные материалы feedback.json.
-
-      Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
-      Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
-    produced_artifacts:
-      - scope: run
-        path: refinement.md
-        required: true
-      - scope: run
-        path: activation.json
-        required: true
-    expected_mutations: []
-    on_success:
-      transition: command-check-tickets
-    skill_refs:
-      - bmad-agent-po-7-2-1-codex-375e885bb0@0.1
-      - bmad-7-2-1-codex-ad543bde02@0.1
-      - bmod-method-7-2-1-codex-ba421b9a35@0.1
-      - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
-  - id: command-check-tickets
-    title: Проверить истории и целостность дерева
-    type: command
-    execution_context:
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-baseline
-        path: baseline.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-architecture-artifacts
-        path: architecture.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-draft-stories
-        path: tickets.toml
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-validate-split
-        path: split-review.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-decomposition
-        path: decomposition.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-refine-stories
-        path: refinement.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-draft-stories
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-validate-split
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-refine-stories
-        path: activation.json
-    instruction: |
-      set -eu
-      if [ ! -d .hgsdlc/nodes ] && [ -d ../.hgsdlc/nodes ]; then cd ..; fi
-      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-      tool=.hgsdlc/bmad-planning/flows/launch.py
-      python3 -I -B -c 'import hashlib,sys;sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()!=sys.argv[2])' "$tool" 5cc7495e40ec5109254db6dd275dae5a6f42b51384d7621356516181506a25bd
-      python3 -I -B "$tool" 10d7cabd1a9889d4b9cdf080a60b0efdda60564ae23f53cc37ae304bb445e114 bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1 verify command-check-tickets tree '{"command-baseline":${(step["command-baseline"].attempt)?c},"command-check-architecture-artifacts":${(step["command-check-architecture-artifacts"].attempt)?c},"ai-draft-stories":${(step["ai-draft-stories"].attempt)?c},"ai-validate-split":${(step["ai-validate-split"].attempt)?c},"command-check-decomposition":${(step["command-check-decomposition"].attempt)?c},"ai-refine-stories":${(step["ai-refine-stories"].attempt)?c},"design":"${step["human-approve-architecture-delta"].decision}","split":"${step["human-approve-split"].decision}"}'
-    produced_artifacts:
-      - scope: run
-        path: tree.json
-        required: true
-      - scope: run
-        path: stories.md
-        required: true
-    expected_mutations: []
-    on_success:
-      transition: ai-tea-test-design
-    on_rework:
-      transition: command-collect-feedback
-      max_loop_count: 6
-      keep_changes: true
-      session_policy: new_session
-    on_redesign:
-      transition: ai-initiative-prd
-      max_loop_count: 3
-  - id: ai-tea-test-design
-    title: TEA · Разработать тест-план одного эпика
-    type: ai
-    execution_context:
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-architecture-artifacts
-        path: architecture.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-tickets
-        path: tree.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-tickets
-        path: stories.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-collect-feedback
-        path: feedback.json
-    routing_type: static
-    clarification:
-      enabled: true
-      assignee: TEAM_MEMBER
-    retry_policy:
-      on_errors:
-        - MISSING_EXECUTION_CONTEXT
-        - AGENT_EXECUTION_FAILED
-        - AGENT_SESSION_RESUME_FAILED
-        - NODE_SUMMARY_VALIDATION_FAILED
-        - TRANSITION_NOT_FOUND
-        - ACP_REQUEST_FAILED
-        - NODE_VALIDATION_FAILED
-        - ACP_TIMEOUT
-      attempts: 7
-    instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-tea-test-design. Используй только навыки этого шага. Если проверка не прошла, остановись.
-
-      Выполни штатный Epic Test Design ровно для одного epic_num, равного десятичному epic_id из tree.json. Пройди steps-c с 01 по 05 (Create), Resume для незавершённого плана, Edit и Validate для изменений. Используй tea-index.csv и материалы по рискам и покрытию. В _bmad-output/test-artifacts/test-design/ сохрани test-design-epic-<n>.md и test-design-progress-epic-<n>.md по step-05, включая runScope epic, runKey epic-<n>, workflowStatus completed и lastStep. Сохрани точную копию плана в test-design.md текущей попытки.
-      Дополни стандартный план таблицей из девяти колонок с внешними |, по строке на ID из requirements без диапазонов. Порядок: ID | приоритет P0–P3 | вероятность 1–3 | влияние 1–3 | риск | уровень | вход | ожидаемый результат | сценарий. Найди фактические тесты по структуре проекта и конфигурации сборки, укажи пути или явно отметь отсутствие покрытия. Отделяй запланированное от выполненного. Оставь автоматизацию и Trace для следующих этапов. Не меняй дерево.
-
-      Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
-      Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
-    produced_artifacts:
-      - scope: run
-        path: test-design.md
-        required: true
-      - scope: run
-        path: activation.json
-        required: true
-    expected_mutations: []
-    on_success:
-      transition: ai-gate-check
-    skill_refs:
-      - bmad-tea-test-design-4-10-3-codex-06ba313912@0.1
-      - bmad-7-2-1-codex-ad543bde02@0.1
-      - bmod-method-7-2-1-codex-ba421b9a35@0.1
-      - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
-      - bmod-tea-4-10-3-codex-ccb52a0f29@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
-  - id: ai-gate-check
-    title: Sofia · Проверить готовность выбранного эпика
-    type: ai
-    execution_context:
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-architecture-artifacts
-        path: architecture.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-tickets
-        path: tree.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-tickets
-        path: stories.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-tea-test-design
-        path: test-design.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-collect-feedback
-        path: feedback.json
+        node_id: ai-propose-epics
+        path: scope.json
     routing_type: dynamic
     clarification:
       enabled: true
@@ -2385,160 +1581,153 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-po. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Следуй готовому сценарию Sofia. Сохрани историю решений и закрытые задачи.
+      Используй подключённый bmad-agent-po по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Следуй сценарию Sofia, включая штатную активацию один раз за попытку.
 
-      Сверь предыдущие замечания из feedback.json с текущими документами. Выполни VALIDATE по references/validate.md и validate-checks.md. Для каждого нового ID из tree.json сверь всю цепочку от PRD до verify, зависимости, архитектуру, UX и отрицательные сценарии. Сверь stories.md и test-design.md с текущими файлами. При замечаниях к критериям отправь на доработку. Не меняй файлы проекта. Раздели запланированные и выполненные проверки. Запиши readiness-report.md с выводом, пробелами и доказательствами. Если меняется объём или исходные решения, on_correct_course. Для дефектов декомпозиции on_rework. Только при готовности on_success. Для будущих эпиков проверяй лишь границы и зависимости. Убедись, что каждый тест воспроизводим и покрывает свой ID. Не принимай заглушки или пустые журналы.
-      Если проверка пройдена, выбери on_success.
+      <#assign gate = step["human-approve-split"]!{} />
+      <#if gate.decision??>Решение и замечания — ${gate.decision} ${gate.comment!""} ${gate.rework_instruction!""}</#if>
+      Перед изменением проверь, что исходные документы совпадают с версиями, переданными на согласование. При расхождении остановись и запроси решение.
+      Только после согласования перенеси точную копию утверждённого tickets.toml в tickets/<эпик>/tickets/tickets.toml выбранной инициативы. Сохрани прежние записи, зависимости и ID. Проверь соответствие SPEC, наследование UX, ссылки на контекст и ограничения из review.md. Для новых историй оставь уточнение открытым. Проверь результат средствами Sofia. В breakdown.md перечисли пути, ID, что изменилось и как закрыты замечания. При расхождении состава, зависимостей или покрытия выбери on_revise. При изменении согласованных документов выбери on_redesign. Иначе on_success.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
     produced_artifacts:
       - scope: run
-        path: readiness-report.md
+        path: breakdown.md
         required: true
-      - scope: run
-        path: activation.json
+    expected_mutations:
+      - scope: project
+        path: _bmad-output/initiative-*/tickets/epic-*/tickets/tickets.toml
         required: true
-    expected_mutations: []
     on_success:
-      transition: command-check-readiness
-    on_correct_course:
-      transition: ai-prepare-replan
-    on_rework:
-      transition: command-collect-feedback
-      max_loop_count: 6
-      keep_changes: true
-      session_policy: new_session
+      transition: ai-refine-stories
     skill_refs:
       - bmad-agent-po-7-2-1-codex-375e885bb0@0.1
       - bmad-7-2-1-codex-ad543bde02@0.1
       - bmod-method-7-2-1-codex-ba421b9a35@0.1
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
-  - id: command-check-readiness
-    title: Сверить утверждённые версии и покрытие TEA
-    type: command
-    execution_context:
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-baseline
-        path: baseline.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-architecture-artifacts
-        path: architecture.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-tickets
-        path: tree.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-tickets
-        path: stories.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-tea-test-design
-        path: test-design.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-gate-check
-        path: readiness-report.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-tea-test-design
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-gate-check
-        path: activation.json
-    instruction: |
-      set -eu
-      if [ ! -d .hgsdlc/nodes ] && [ -d ../.hgsdlc/nodes ]; then cd ..; fi
-      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-      tool=.hgsdlc/bmad-planning/flows/launch.py
-      python3 -I -B -c 'import hashlib,sys;sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()!=sys.argv[2])' "$tool" 5cc7495e40ec5109254db6dd275dae5a6f42b51384d7621356516181506a25bd
-      python3 -I -B "$tool" 10d7cabd1a9889d4b9cdf080a60b0efdda60564ae23f53cc37ae304bb445e114 bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1 verify command-check-readiness readiness '{"command-baseline":${(step["command-baseline"].attempt)?c},"command-check-architecture-artifacts":${(step["command-check-architecture-artifacts"].attempt)?c},"command-check-tickets":${(step["command-check-tickets"].attempt)?c},"ai-tea-test-design":${(step["ai-tea-test-design"].attempt)?c},"ai-gate-check":${(step["ai-gate-check"].attempt)?c},"design":"${step["human-approve-architecture-delta"].decision}"}'
-    produced_artifacts:
-      - scope: run
-        path: readiness.json
-        required: true
-    expected_mutations: []
-    on_success:
-      transition: human-approve-readiness
-    on_rework:
-      transition: command-collect-feedback
-      max_loop_count: 6
-      keep_changes: true
-      session_policy: new_session
     on_redesign:
       transition: ai-initiative-prd
       max_loop_count: 3
-  - id: human-approve-readiness
-    title: Принять полные тексты историй и проверки
-    type: human_approval
-    execution_context:
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-readiness
-        path: readiness.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-gate-check
-        path: readiness-report.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-tickets
-        path: stories.md
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-tea-test-design
-        path: test-design.md
-    assignee: TEAM_MEMBER
-    instruction: |
-      Сверьте требования и проверку каждой истории выбранного эпика. Подтверждение относится ко всем показанным историям. Approve подтверждает показанную версию. Для изменений выберите Rework и укажите замечания.
-    produced_artifacts: []
-    expected_mutations: []
-    on_approve:
-      transition: command-approve-stories
-    on_rework:
-      transition: command-collect-feedback
-  - id: ai-prepare-replan
-    title: Sofia · Оценить влияние изменения
+    on_revise:
+      transition: ai-draft-stories
+      max_loop_count: 6
+  - id: ai-refine-stories
+    title: Sofia · Уточнить критерии историй
     type: ai
     execution_context:
       - type: artifact_ref
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-check-architecture-artifacts
-        path: architecture.json
+        node_id: ai-review-architecture
+        path: review.md
       - type: artifact_ref
         required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-decompose-epics
+        path: breakdown.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-draft-stories
+        path: tickets.toml
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-propose-epics
+        path: scope.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-draft-stories
+        path: epic-spec.md
+    routing_type: dynamic
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_SUMMARY_VALIDATION_FAILED
+        - TRANSITION_NOT_FOUND
+        - ACP_REQUEST_FAILED
+        - NODE_VALIDATION_FAILED
+        - ACP_TIMEOUT
+      attempts: 7
+    instruction: |
+      Используй подключённый bmad-agent-po по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Следуй сценарию Sofia, включая штатную активацию один раз за попытку.
+
+      Выполни REFINE для каждой новой истории из breakdown.md по references/ticket.md. В очереди проверь refine = true. В файле story-<slug>.md оставь refined: false до согласования. Сохрани id, parent, covers, context, after, hitl и risk. В разделах Requirements и Verification явно назови каждый ID из covers, запиши критерии EARS, отрицательные сценарии, входы, наблюдаемые результаты и способ проверки. Проверь Invariants & Boundaries, References, матрицу покрытия, OKR и зависимости.
+      Проверь status, trace и next по правилам Sofia. Сверь существующие задачи с baseline.md, новые с утверждённым tickets.toml и эпиком. В refinement.md запиши номер эпика, новые ID, требования, пути, замечания и результаты проверок. В stories.md собери полные тексты новых историй с путями и контрольными суммами. При пробелах выбери on_revise, при изменениях согласованных документов on_redesign, иначе on_success.
+
+      Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
+      Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
+    produced_artifacts:
+      - scope: run
+        path: refinement.md
+        required: true
+      - scope: run
+        path: stories.md
+        required: true
+    expected_mutations:
+      - scope: project
+        path: _bmad-output/initiative-*/tickets/epic-*/tickets/story-*.md
+        required: true
+    on_success:
+      transition: ai-tea-test-design
+    skill_refs:
+      - bmad-agent-po-7-2-1-codex-375e885bb0@0.1
+      - bmad-7-2-1-codex-ad543bde02@0.1
+      - bmod-method-7-2-1-codex-ba421b9a35@0.1
+      - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
+    on_redesign:
+      transition: ai-initiative-prd
+      max_loop_count: 3
+    on_revise:
+      transition: ai-draft-stories
+      max_loop_count: 6
+  - id: ai-tea-test-design
+    title: TEA · Разработать тест-план одного эпика
+    type: ai
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-review-architecture
+        path: review.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-refine-stories
+        path: refinement.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-refine-stories
+        path: stories.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
+      - type: artifact_ref
+        required: false
         scope: run
         transfer_mode: by_ref
         node_id: ai-gate-check
@@ -2547,8 +1736,8 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-check-tickets
-        path: tree.json
+        node_id: ai-draft-stories
+        path: epic-spec.md
     routing_type: static
     clarification:
       enabled: true
@@ -2565,8 +1754,198 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-po. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Следуй готовому сценарию Sofia. Сохрани историю решений и закрытые задачи.
+      Используй подключённый bmad-tea-test-design по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи.
+
+      При повторе учти приложенные замечания к текущей версии. Сохрани уже принятые решения.
+      Выполни штатный Epic Test Design ровно для одного epic_num, равного номеру эпика из refinement.md. Пройди steps-c с 01 по 05 (Create), Resume для незавершённого плана, Edit и Validate для изменений. Используй tea-index.csv и материалы по рискам и покрытию. В _bmad-output/test-artifacts/test-design/ сохрани test-design-epic-<n>.md и test-design-progress-epic-<n>.md по step-05, включая runScope epic, runKey epic-<n>, workflowStatus completed и lastStep. Сохрани точную копию плана в test-design.md текущей попытки.
+      Дополни стандартный план таблицей из девяти колонок с внешними |, по строке на ID из requirements без диапазонов. Порядок: ID | приоритет P0–P3 | вероятность 1–3 | влияние 1–3 | риск | уровень | вход | ожидаемый результат | сценарий. Найди фактические тесты по структуре проекта и конфигурации сборки, укажи пути или явно отметь отсутствие покрытия. Отделяй запланированное от выполненного. Оставь автоматизацию и Trace для следующих этапов. Не меняй дерево.
+
+      Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
+      Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
+    produced_artifacts:
+      - scope: run
+        path: test-design.md
+        required: true
+    expected_mutations:
+      - scope: project
+        path: _bmad-output/test-artifacts/test-design/**
+        required: true
+    on_success:
+      transition: ai-gate-check
+    skill_refs:
+      - bmad-tea-test-design-4-10-3-codex-06ba313912@0.1
+      - bmad-7-2-1-codex-ad543bde02@0.1
+      - bmod-method-7-2-1-codex-ba421b9a35@0.1
+      - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
+      - bmod-tea-4-10-3-codex-ccb52a0f29@0.1
+  - id: ai-gate-check
+    title: Sofia · Проверить готовность выбранного эпика
+    type: ai
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-review-architecture
+        path: review.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-refine-stories
+        path: refinement.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-refine-stories
+        path: stories.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-tea-test-design
+        path: test-design.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-draft-stories
+        path: tickets.toml
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-propose-epics
+        path: scope.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-draft-stories
+        path: epic-spec.md
+    routing_type: dynamic
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_SUMMARY_VALIDATION_FAILED
+        - TRANSITION_NOT_FOUND
+        - ACP_REQUEST_FAILED
+        - NODE_VALIDATION_FAILED
+        - ACP_TIMEOUT
+      attempts: 7
+    instruction: |
+      Используй подключённый bmad-agent-po по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Следуй сценарию Sofia, включая штатную активацию один раз за попытку.
+
+      В отдельной сессии выполни VALIDATE по references/validate.md и validate-checks.md. Не меняй файлы проекта. Сверь SPEC, родительские ID, зависимости и покрытие от PRD до Verification, включая UX, инварианты и отрицательные сценарии. Проверь status, trace и next. Сверь пути и тексты историй с stories.md, утверждённую очередь с tickets.toml и документы с review.md. Старые завершённые задачи из baseline.md должны сохраниться.
+      Проверь копию тест-плана и контрольную точку TEA для этого эпика. Сценарии должны быть воспроизводимы и покрывать каждое требование. Для будущих эпиков проверь только границы и зависимости. Запиши доказательства, пробелы, статус проверок и контрольные суммы проверенных файлов в readiness-report.md. Отдели запланированное от выполненного. При изменении объёма или исходных решений выбери on_correct_course. Для исправления историй или тест-плана выбери on_revise. Только при готовности выбери on_success.
+
+      Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
+      Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
+    produced_artifacts:
+      - scope: run
+        path: readiness-report.md
+        required: true
+    expected_mutations: []
+    on_success:
+      transition: human-approve-readiness
+    on_correct_course:
+      transition: ai-prepare-replan
+    skill_refs:
+      - bmad-agent-po-7-2-1-codex-375e885bb0@0.1
+      - bmad-7-2-1-codex-ad543bde02@0.1
+      - bmod-method-7-2-1-codex-ba421b9a35@0.1
+      - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
+    on_revise:
+      transition: ai-draft-stories
+      max_loop_count: 6
+  - id: human-approve-readiness
+    title: Принять полные тексты историй и проверки
+    type: human_approval
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-gate-check
+        path: readiness-report.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-refine-stories
+        path: stories.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-tea-test-design
+        path: test-design.md
+    assignee: TEAM_MEMBER
+    instruction: |
+      Сверьте требования и проверку каждой истории выбранного эпика. Подтверждение относится ко всем показанным историям. Approve подтверждает показанную версию. Для изменений выберите Rework и укажите замечания.
+    produced_artifacts: []
+    expected_mutations: []
+    on_approve:
+      transition: ai-accept-stories
+    on_rework:
+      transition: ai-draft-stories
+  - id: ai-prepare-replan
+    title: Sofia · Оценить влияние изменения
+    type: ai
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-review-architecture
+        path: review.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-gate-check
+        path: readiness-report.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-refine-stories
+        path: refinement.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
+    routing_type: static
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_SUMMARY_VALIDATION_FAILED
+        - TRANSITION_NOT_FOUND
+        - ACP_REQUEST_FAILED
+        - NODE_VALIDATION_FAILED
+        - ACP_TIMEOUT
+      attempts: 7
+    instruction: |
+      Используй подключённый bmad-agent-po по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Следуй сценарию Sofia, включая штатную активацию один раз за попытку.
 
       Используй REPLAN, references/replan.md. В replan-decision.md опиши причину, затронутые требования и ID задач, варианты и риски. Не меняй файлы проекта. Учти .memlog.md, затронутые исходники, сделанное, отложенное и открытые зависимости.
 
@@ -2576,9 +1955,6 @@ nodes:
       - scope: run
         path: replan-decision.md
         required: true
-      - scope: run
-        path: activation.json
-        required: true
     expected_mutations: []
     on_success:
       transition: ai-generate-change-proposal
@@ -2587,7 +1963,6 @@ nodes:
       - bmad-7-2-1-codex-ad543bde02@0.1
       - bmod-method-7-2-1-codex-ba421b9a35@0.1
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
   - id: ai-generate-change-proposal
     title: Sofia · Подготовить изменения для согласования
     type: ai
@@ -2604,6 +1979,12 @@ nodes:
         transfer_mode: by_ref
         node_id: ai-gate-check
         path: readiness-report.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
     routing_type: static
     clarification:
       enabled: true
@@ -2620,12 +2001,11 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-po. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Следуй готовому сценарию Sofia. Сохрани историю решений и закрытые задачи.
+      Используй подключённый bmad-agent-po по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Следуй сценарию Sofia, включая штатную активацию один раз за попытку.
 
       <#assign gate = step["human-approve-change-proposal"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-      Подготовь change-proposal.md с точными изменениями, путями и ID, последствиями для PRD, архитектуры, тестов и задач, способом проверки и отката. До согласования проект не меняй. Это служебная записка только для этого шага. Укажи задания John, Sally, Winston, изменения UX и порядок повторных проверок.
+      <#if gate.decision??>Решение и замечания — ${gate.decision} ${gate.comment!""} ${gate.rework_instruction!""}</#if>
+      Подготовь change-proposal.md с точными изменениями, путями и ID, последствиями для PRD, архитектуры, тестов и задач, способом проверки и отката. До согласования проект не меняй. Укажи задания John, Sally, Winston, изменения UX и порядок повторных проверок.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
@@ -2633,60 +2013,14 @@ nodes:
       - scope: run
         path: change-proposal.md
         required: true
-      - scope: run
-        path: activation.json
-        required: true
     expected_mutations: []
     on_success:
-      transition: command-skills-generate-change-proposal
+      transition: human-approve-change-proposal
     skill_refs:
       - bmad-agent-po-7-2-1-codex-375e885bb0@0.1
       - bmad-7-2-1-codex-ad543bde02@0.1
       - bmod-method-7-2-1-codex-ba421b9a35@0.1
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
-  - id: command-skills-generate-change-proposal
-    title: Проверить навыки · Sofia · Подготовить изменения для согласования
-    type: command
-    execution_context:
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-tea-test-design
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-gate-check
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-prepare-replan
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-generate-change-proposal
-        path: activation.json
-    instruction: |
-      set -eu
-      if [ ! -d .hgsdlc/nodes ] && [ -d ../.hgsdlc/nodes ]; then cd ..; fi
-      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-      tool=.hgsdlc/bmad-planning/flows/launch.py
-      python3 -I -B -c 'import hashlib,sys;sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()!=sys.argv[2])' "$tool" 5cc7495e40ec5109254db6dd275dae5a6f42b51384d7621356516181506a25bd
-      python3 -I -B "$tool" 10d7cabd1a9889d4b9cdf080a60b0efdda60564ae23f53cc37ae304bb445e114 bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1 verify command-skills-generate-change-proposal bindings '{"ai-tea-test-design":${(step["ai-tea-test-design"].attempt)?c},"ai-gate-check":${(step["ai-gate-check"].attempt)?c},"ai-prepare-replan":${(step["ai-prepare-replan"].attempt)?c},"ai-generate-change-proposal":${(step["ai-generate-change-proposal"].attempt)?c}}'
-    produced_artifacts:
-      - scope: run
-        path: bindings.json
-        required: true
-    expected_mutations: []
-    on_success:
-      transition: human-approve-change-proposal
   - id: human-approve-change-proposal
     title: Согласовать пересмотр
     type: human_approval
@@ -2728,6 +2062,12 @@ nodes:
         transfer_mode: by_ref
         node_id: ai-gate-check
         path: readiness-report.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
     routing_type: static
     clarification:
       enabled: true
@@ -2744,11 +2084,10 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-po. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Следуй готовому сценарию Sofia. Сохрани историю решений и закрытые задачи.
+      Используй подключённый bmad-agent-po по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Следуй сценарию Sofia, включая штатную активацию один раз за попытку.
 
       <#assign gate = step["human-approve-change-proposal"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
+      <#if gate.decision??>Решение и замечания — ${gate.decision} ${gate.comment!""} ${gate.rework_instruction!""}</#if>
       Сверь approve и зафиксируй только согласованные изменения в apply-summary.md в результатах шага. По replan.md опиши отдельные задания для John, Sally и Winston, затем SPEC, re-slice, снятие зависимостей, датированные Decision: и TEA. Не редактируй документы специалистов. Следующие сессии обновят затронутые файлы и повторят согласования.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
@@ -2757,70 +2096,36 @@ nodes:
       - scope: run
         path: apply-summary.md
         required: true
-      - scope: run
-        path: activation.json
-        required: true
     expected_mutations: []
     on_success:
-      transition: command-skills-apply-change-proposal
+      transition: ai-initiative-prd
+      max_loop_count: 3
     skill_refs:
       - bmad-agent-po-7-2-1-codex-375e885bb0@0.1
       - bmad-7-2-1-codex-ad543bde02@0.1
       - bmod-method-7-2-1-codex-ba421b9a35@0.1
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
-  - id: command-skills-apply-change-proposal
-    title: Проверить навыки · Sofia · Передать REPLAN специалистам
-    type: command
+  - id: ai-accept-stories
+    title: Sofia · Применить согласованные критерии и проверить очередь
+    type: ai
     execution_context:
       - type: artifact_ref
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-apply-change-proposal
-        path: activation.json
-    instruction: |
-      set -eu
-      if [ ! -d .hgsdlc/nodes ] && [ -d ../.hgsdlc/nodes ]; then cd ..; fi
-      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-      tool=.hgsdlc/bmad-planning/flows/launch.py
-      python3 -I -B -c 'import hashlib,sys;sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()!=sys.argv[2])' "$tool" 5cc7495e40ec5109254db6dd275dae5a6f42b51384d7621356516181506a25bd
-      python3 -I -B "$tool" 10d7cabd1a9889d4b9cdf080a60b0efdda60564ae23f53cc37ae304bb445e114 bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1 verify command-skills-apply-change-proposal bindings '{"ai-apply-change-proposal":${(step["ai-apply-change-proposal"].attempt)?c}}'
-    produced_artifacts:
-      - scope: run
-        path: bindings.json
-        required: true
-    expected_mutations: []
-    on_success:
-      transition: ai-initiative-prd
-      max_loop_count: 6
-  - id: command-approve-stories
-    title: Зафиксировать принятые критерии и пересчитать очередь
-    type: command
-    execution_context:
+        node_id: ai-review-architecture
+        path: review.md
       - type: artifact_ref
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-baseline
-        path: baseline.json
+        node_id: ai-refine-stories
+        path: refinement.md
       - type: artifact_ref
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-check-architecture-artifacts
-        path: architecture.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-tickets
-        path: tree.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: command-check-tickets
+        node_id: ai-refine-stories
         path: stories.md
       - type: artifact_ref
         required: true
@@ -2838,42 +2143,72 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-check-readiness
-        path: readiness.json
+        node_id: ai-plan-initiative
+        path: baseline.md
       - type: artifact_ref
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-tea-test-design
-        path: activation.json
+        node_id: ai-draft-stories
+        path: tickets.toml
       - type: artifact_ref
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: ai-gate-check
-        path: activation.json
+        node_id: ai-propose-epics
+        path: scope.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-draft-stories
+        path: epic-spec.md
+    routing_type: dynamic
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_SUMMARY_VALIDATION_FAILED
+        - TRANSITION_NOT_FOUND
+        - ACP_REQUEST_FAILED
+        - NODE_VALIDATION_FAILED
+        - ACP_TIMEOUT
+      attempts: 7
     instruction: |
-      set -eu
-      if [ ! -d .hgsdlc/nodes ] && [ -d ../.hgsdlc/nodes ]; then cd ..; fi
-      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-      tool=.hgsdlc/bmad-planning/flows/launch.py
-      python3 -I -B -c 'import hashlib,sys;sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()!=sys.argv[2])' "$tool" 5cc7495e40ec5109254db6dd275dae5a6f42b51384d7621356516181506a25bd
-      python3 -I -B "$tool" 10d7cabd1a9889d4b9cdf080a60b0efdda60564ae23f53cc37ae304bb445e114 bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1 verify command-approve-stories approve '{"command-baseline":${(step["command-baseline"].attempt)?c},"command-check-architecture-artifacts":${(step["command-check-architecture-artifacts"].attempt)?c},"command-check-tickets":${(step["command-check-tickets"].attempt)?c},"ai-tea-test-design":${(step["ai-tea-test-design"].attempt)?c},"ai-gate-check":${(step["ai-gate-check"].attempt)?c},"command-check-readiness":${(step["command-check-readiness"].attempt)?c},"design":"${step["human-approve-architecture-delta"].decision}","decision":"${step["human-approve-readiness"].decision}"}'
+      Используй подключённый bmad-agent-po по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Следуй сценарию Sofia, включая штатную активацию один раз за попытку.
+
+      <#assign gate = step["human-approve-readiness"]!{} />
+      <#if gate.decision??>Решение и замечания — ${gate.decision} ${gate.comment!""} ${gate.rework_instruction!""}</#if>
+      Сначала в режиме чтения проверь решение о согласовании полных текстов. Сопоставь текущие документы, истории, tickets.toml, план и контрольную точку TEA с материалами согласования и контрольными суммами. Проверь status, trace и next. При расхождении ничего не меняй, опиши причину в queue.md и выбери on_revise. При изменении исходных решений выбери on_redesign.
+      Только после Approve и успешной сверки установи refined: true исключительно у новых принятых историй из stories.md. Не меняй тексты, закрытые задачи или оценки. Выполни штатную проверку спецификаций и повторно проверь status, trace и next. При нарушении целостности или отсутствии новой готовой задачи верни только свои отметки в предыдущее состояние и выбери on_revise. В queue.md укажи принятые ID, пути, результаты проверок, готовые и заблокированные истории с причинами. При успехе выбери on_success.
+
+      Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
+      Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
     produced_artifacts:
       - scope: run
-        path: approve.json
+        path: queue.md
         required: true
-    expected_mutations: []
+    expected_mutations:
+      - scope: project
+        path: _bmad-output/initiative-*/tickets/epic-*/tickets/story-*.md
+        required: true
     on_success:
       transition: ai-build-handoff
-    on_rework:
-      transition: command-collect-feedback
-      max_loop_count: 6
-      keep_changes: true
-      session_policy: new_session
+    skill_refs:
+      - bmad-agent-po-7-2-1-codex-375e885bb0@0.1
+      - bmad-7-2-1-codex-ad543bde02@0.1
+      - bmod-method-7-2-1-codex-ba421b9a35@0.1
+      - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
     on_redesign:
       transition: ai-initiative-prd
       max_loop_count: 3
+    on_revise:
+      transition: ai-draft-stories
+      max_loop_count: 6
   - id: ai-build-handoff
     title: Sofia · Передать очередь в Build
     type: ai
@@ -2882,8 +2217,8 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-approve-stories
-        path: approve.json
+        node_id: ai-accept-stories
+        path: queue.md
       - type: artifact_ref
         required: true
         scope: run
@@ -2896,6 +2231,12 @@ nodes:
         transfer_mode: by_ref
         node_id: ai-gate-check
         path: readiness-report.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
     routing_type: static
     clarification:
       enabled: true
@@ -2912,19 +2253,15 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-po. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Следуй готовому сценарию Sofia. Сохрани историю решений и закрытые задачи.
+      Используй подключённый bmad-agent-po по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Следуй сценарию Sofia, включая штатную активацию один раз за попытку.
 
-      Используй BOARD в режиме чтения. Составь handoff.md по актуальному next из approve.json и свежему status для новых задач. Покажи порядок, after, hitl, что требует REFINE и что готово для bmad-build. Укажи будущие проверки TEA, кто выполняет независимую приёмку и что должен увидеть пользователь. Не выдавай готовность к Build за приёмку реализации. Сохрани копию в _bmad-output/reports/run-${run.id}/handoff.md. Не запускай реализацию и не меняй статусы или оценки без решения человека.
+      Используй BOARD в режиме чтения. Сверь queue.md со свежими status и next. В handoff.md отрази порядок, after, hitl, необходимые уточнения и готовность к Build. Укажи последующие проверки TEA и критерии независимой приёмки. Не запускай разработку. Сохрани точную копию в _bmad-output/reports/run-${run.id}/handoff.md.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
     produced_artifacts:
       - scope: run
         path: handoff.md
-        required: true
-      - scope: run
-        path: activation.json
         required: true
       - scope: project
         path: _bmad-output/reports/run-*/handoff.md
@@ -2937,7 +2274,6 @@ nodes:
       - bmad-7-2-1-codex-ad543bde02@0.1
       - bmod-method-7-2-1-codex-ba421b9a35@0.1
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
   - id: ai-epic-requirements-html
     title: Sofia · Собрать итоговый отчёт
     type: ai
@@ -2946,8 +2282,8 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-check-architecture-artifacts
-        path: architecture.json
+        node_id: ai-review-architecture
+        path: review.md
       - type: artifact_ref
         required: true
         scope: run
@@ -2958,13 +2294,13 @@ nodes:
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-approve-stories
-        path: approve.json
+        node_id: ai-accept-stories
+        path: queue.md
       - type: artifact_ref
         required: true
         scope: run
         transfer_mode: by_ref
-        node_id: command-check-tickets
+        node_id: ai-refine-stories
         path: stories.md
       - type: artifact_ref
         required: true
@@ -2978,6 +2314,12 @@ nodes:
         transfer_mode: by_ref
         node_id: ai-gate-check
         path: readiness-report.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-plan-initiative
+        path: baseline.md
     routing_type: static
     clarification:
       enabled: true
@@ -2994,12 +2336,11 @@ nodes:
         - ACP_TIMEOUT
       attempts: 7
     instruction: |
-      Начни с подключённого навыка bmad-planning-runtime. Работай по подготовленной им инструкции bmad-agent-po. Используй только навыки этого шага. Если проверка не прошла, остановись.
-      Следуй готовому сценарию Sofia. Сохрани историю решений и закрытые задачи.
+      Используй подключённый bmad-agent-po по его SKILL.md. Корень BMAD и инициатива указаны в baseline.md. Сверь копии нужных навыков с точными пакетами этого шага из .codex/skills. При расхождении остановись. Не используй BMAD проекта или профиля. Используй только штатные инструменты навыков, не создавай своих скриптов. Сохрани код, историю и закрытые задачи. Следуй сценарию Sofia, включая штатную активацию один раз за попытку.
 
       <#assign gate = step["human-approve-epic-requirements-html"]!{} />
-      Решение и замечания: ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
-      Создай автономный отчёт _bmad-output/reports/run-${run.id}/requirements.html на русском с навигацией по эпикам, критериями, связями требований с ID задач, рисками, сценариями тестов и очередью. Используй семантический HTML, встроенные стили и экранируй текст. Без внешних ресурсов и скриптов. Приложи точную копию requirements.html к результату этого шага. Для статуса бери approve.json, будущие эпики пометь как предварительные.
+      <#if gate.decision??>Решение и замечания — ${gate.decision} ${gate.comment!""} ${gate.rework_instruction!""}</#if>
+      Создай автономный отчёт _bmad-output/reports/run-${run.id}/requirements.html на русском с навигацией по эпикам, критериями, связями требований с ID задач, рисками, сценариями тестов и очередью. Используй семантический HTML, встроенные стили и экранируй текст. Без внешних ресурсов и скриптов. Приложи точную копию requirements.html к результату этого шага. Для статуса бери queue.md, будущие эпики пометь как предварительные.
 
       Если нужен ответ человека, сохрани по шаблону ниже итог со статусом needs_input без route. В clarification.form задай один вопрос. Для выбора предложи необязательные варианты (radio) и отдельное необязательное поле «Свой ответ» (textarea). Без вариантов оставь одно обязательное текстовое поле. Заверши ход и дождись ответа.
       Учти ответ и продолжи тот же шаг. Для следующего вопроса создай новую форму. Не спрашивай повторно о решённом. Укажи done только после завершения работы.
@@ -3007,51 +2348,17 @@ nodes:
       - scope: run
         path: requirements.html
         required: true
-      - scope: run
-        path: activation.json
-        required: true
       - scope: project
         path: _bmad-output/reports/run-*/requirements.html
         required: true
     expected_mutations: []
     on_success:
-      transition: command-skills-epic-requirements-html
+      transition: human-approve-epic-requirements-html
     skill_refs:
       - bmad-agent-po-7-2-1-codex-375e885bb0@0.1
       - bmad-7-2-1-codex-ad543bde02@0.1
       - bmod-method-7-2-1-codex-ba421b9a35@0.1
       - bmod-core-tools-7-2-1-codex-8b80e77753@0.1
-      - bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1
-  - id: command-skills-epic-requirements-html
-    title: Проверить навыки · Sofia · Собрать итоговый отчёт
-    type: command
-    execution_context:
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-build-handoff
-        path: activation.json
-      - type: artifact_ref
-        required: true
-        scope: run
-        transfer_mode: by_ref
-        node_id: ai-epic-requirements-html
-        path: activation.json
-    instruction: |
-      set -eu
-      if [ ! -d .hgsdlc/nodes ] && [ -d ../.hgsdlc/nodes ]; then cd ..; fi
-      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-      tool=.hgsdlc/bmad-planning/flows/launch.py
-      python3 -I -B -c 'import hashlib,sys;sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()!=sys.argv[2])' "$tool" 5cc7495e40ec5109254db6dd275dae5a6f42b51384d7621356516181506a25bd
-      python3 -I -B "$tool" 10d7cabd1a9889d4b9cdf080a60b0efdda60564ae23f53cc37ae304bb445e114 bmad-planning-runtime-0-7-codex-10d7cabd1a@0.1 verify command-skills-epic-requirements-html bindings '{"ai-build-handoff":${(step["ai-build-handoff"].attempt)?c},"ai-epic-requirements-html":${(step["ai-epic-requirements-html"].attempt)?c}}'
-    produced_artifacts:
-      - scope: run
-        path: bindings.json
-        required: true
-    expected_mutations: []
-    on_success:
-      transition: human-approve-epic-requirements-html
   - id: human-approve-epic-requirements-html
     title: Принять итоговый отчёт
     type: human_approval
