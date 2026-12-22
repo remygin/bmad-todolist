@@ -41,6 +41,18 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(refs, set(packages))
         self.assertTrue(all("-codex-" in ref and ref.endswith("@0.1") for ref in refs))
 
+    def test_every_ai_step_requires_native_clarification(self):
+        flow = yaml.safe_load((catalog.HERE / "planning-v7.yaml").read_text())
+        for node in flow["nodes"]:
+            if node["type"] != "ai":
+                continue
+            with self.subTest(node=node["id"]):
+                rule = node["instruction"]
+                for term in ("needs_input", "без route", "clarification.form", "один вопрос",
+                             "radio", "«Свой ответ»", "textarea", "дождись ответа", "done"):
+                    self.assertIn(term, rule)
+                self.assertNotIn("on_needs_input", node)
+
     def test_no_project_fallback_or_changed_package(self):
         with TemporaryDirectory() as tmp:
             run = Path(tmp).resolve()
