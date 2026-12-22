@@ -12,12 +12,16 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ("_bmad/scripts/render_skill.py", "_bmad/method/scripts/tickets.py",
-           "_bmad/method/scripts/spec_lint.py")
+           "_bmad/method/scripts/spec_lint.py", "_bmad/scripts/resolve_config.py",
+           "_bmad/scripts/resolve_customization.py", "_bmad/scripts/list_templates.py",
+           ".agents/skills/bmad-agent-po/scripts/read_store.py",
+           ".agents/skills/bmad-agent-po/scripts/memlog.py",
+           ".agents/skills/bmad-facilitate/scripts/progress.py")
 
 
 def dependencies(script):
     header = script.read_text().split("# /// script\n", 1)[1].split("# ///\n", 1)[0]
-    return tomllib.loads("\n".join(line.removeprefix("# ") for line in header.splitlines()))["dependencies"]
+    return tomllib.loads("\n".join(line.removeprefix("# ") for line in header.splitlines())).get("dependencies", [])
 
 
 def prepare():
@@ -39,7 +43,7 @@ def prepare():
                    "--with", "pip", "python", "-m", "pip"]
         subprocess.run([*pip, "download", "--disable-pip-version-check", "--only-binary=:all:",
                         "--dest", str(wheels), *requirements], check=True, timeout=120)
-    # Verify the exact --no-cache invocation used by SKILL.md, without network.
+    # Test offline dependency resolution. Role activation happens inside each AI attempt.
     for script in SCRIPTS:
         subprocess.run(["bash", "-ec", '. "$1" && uv run --no-cache "$2" --help',
                         "preflight", ROOT / "flows/bmad-offline.sh", ROOT / script],
