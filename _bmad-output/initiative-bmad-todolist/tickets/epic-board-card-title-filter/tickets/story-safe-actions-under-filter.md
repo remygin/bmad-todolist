@@ -14,7 +14,7 @@ context:
 - frontend/src/components/kanban/KanbanBoard.tsx
 - frontend/src/components/kanban/KanbanCard.tsx
 after: [1]
-refined: false
+refined: true
 hitl: false
 risk: medium
 okrs: []
