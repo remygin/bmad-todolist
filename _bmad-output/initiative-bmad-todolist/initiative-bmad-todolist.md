@@ -5,6 +5,7 @@ sources:
 - _bmad-output/initiative-bmad-todolist/prd-bmad-todolist-2026-07-18/prd-bmad-todolist-2026-07-18.md
 - _bmad-output/initiative-bmad-todolist/prd-epic-board-card-title-filter/prd-epic-board-card-title-filter.md
 companions:
+- _bmad-output/initiative-bmad-todolist/arch-epic-board-card-title-filter/arch-epic-board-card-title-filter.md
 - _bmad-output/initiative-bmad-todolist/architecture-bmad-todolist-2026-07-18/architecture-bmad-todolist-2026-07-18.md
 ---
 
