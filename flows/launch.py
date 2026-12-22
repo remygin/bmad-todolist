@@ -135,28 +135,6 @@ def briefing(out, root, repo, spec):
                 routes=spec["routes"], output_dir=str(out), summary=str(out / "step-summary.json"))
 
 
-def finish(out, spec, args):
-    route, action, *options = args
-    data = dict(step_id=out.parent.name, attempt=int(out.name[8:]), actions=[action])
-    if route == "ask":
-        fields = [dict(id="answer", type="textarea", required=not options,
-                       label="Свой ответ" if options else action, value=None)]
-        if options:
-            fields.insert(0, dict(id="choice", type="radio", required=False,
-                                  label=action, options=options, value=None))
-        data.update(status="needs_input", clarification={"form": dict(kind="human-form", version="1",
-                                                                        title=action, fields=fields)})
-    else:
-        if route not in spec["routes"] or not action.strip():
-            fail("Invalid route or missing action")
-        for file in spec["outputs"]:
-            p = out / file
-            if not p.is_file() or p.is_symlink() or not p.stat().st_size:
-                fail(f"Missing output {file}")
-        data.update(status="done", route=route)
-    (out / "step-summary.json").write_text(json.dumps(data, ensure_ascii=False))
-
-
 def check_toolkit(root, lock, node, home):
     if root.parent != home or root.resolve() != root or (root.name != "bmad-planning" and not root.name.startswith("bm-")):
         fail("Unexpected toolkit path")
@@ -168,69 +146,60 @@ def check_toolkit(root, lock, node, home):
             fail("Changed BMAD scripts")
 
 
-def main():
-    run = Path.cwd().resolve()
-    repo = checkout(run)
-    package = Path(__file__).absolute().parent
-    pin, runner, mode, node, *args = sys.argv[1:]
+BIND = "ai-bind-toolkit"
+
+
+def check_package(package, pin):
     actual = hashlib.sha256(json.dumps(hashes(package), sort_keys=True).encode()).hexdigest()
     if actual != pin:
         fail("Unexpected planning runtime version")
-    os.environ["BMAD_RUNNER"] = runner
+
+
+def bootstrap(run, repo, package, runner, pin, lock, attempt):
     home = run / ".hgsdlc"
     base = home / "bmad-planning"
-    if home.resolve() != home or base.resolve() != base:
-        fail("Invalid RUN directory")
-    lock = json.loads((package / "bindings.json").read_text())
-    catalog = run / ("." + lock["provider"]) / "skills"
-    if mode == "verify":
-        # The provider replaces its skills directory at each AI node.
-        # Commands use the verified bootstrap copy, never the latest provider folder.
-        if package != base / "flows":
-            fail("Unexpected command source")
-        binding = json.loads((base / "selection.json").read_text())
-        slug = binding["slug"]
-        if select(repo, slug) != slug or binding["repo"] != repo.name:
-            fail("Invalid selection")
-        check_toolkit(base, lock, "ai-bind-toolkit", home)
-        env = environment(base, run, repo, slug)
-        if args[0] == "baseline":
-            # Use the caller's Python installation only for staging public dependencies.
-            subprocess.run(["uv", "run", "--script", package / "prepare.py"], check=True,
-                           cwd=run, env=dict(env, HOME=os.environ["HOME"]))
-        subprocess.run(["bash", "-ec", '. "$1"; shift; exec uv run --script "$@"',
-                        "verify", package / "bmad-offline.sh", package / "verify.py", args[0], node, args[1]],
-                       env=env, cwd=run, check=True)
+    selection = home / "nodes" / BIND / f"attempt-{attempt}" / "selection.json"
+    if selection.resolve() != selection:
+        fail("Invalid selection path")
+    name = json.loads(selection.read_text())["initiative"]
+    if not isinstance(name, str) or not name:
+        fail("Missing initiative")
+    slug = select(repo, name)
+    binding = dict(repo=repo.name, slug=slug, runner=runner, pin=pin)
+    if base.exists():
+        if json.loads((base / "selection.json").read_text()) != binding:
+            fail("Selection or package changed")
+        check_package(base / "flows", pin)
         return
-    if mode not in ("activate", "finish", "list") or node not in lock["nodes"] or package != catalog / runner:
-        fail("Unknown node or package source")
+    root = Path(tempfile.mkdtemp(prefix="bm-", dir=home))
+    install(root, package.parent, lock, BIND)
+    shutil.copytree(package, root / "flows")
+    check_package(root / "flows", pin)
+    configure(root, repo, slug)
+    (root / "selection.json").write_text(json.dumps(binding))
+    root.rename(base)
+
+
+def activate(run, repo, package, lock, node, slug, runner, pin):
+    home = run / ".hgsdlc"
+    if node == BIND or node not in lock["nodes"]:
+        fail("Unknown role")
+    catalog = run / ("." + lock["provider"]) / "skills"
+    check_package(catalog / runner, pin)
     attempts = home / "nodes" / node
     out = max(attempts.glob("attempt-[0-9]*"), key=lambda p: int(p.name[8:]))
     if out.resolve() != out:
         fail("Invalid attempt")
-    spec = lock["tasks"][node]
-    if mode == "list":
-        print(json.dumps(dict(project=str(repo), choices=[x.name for x in
-                         (repo / "_bmad-output").glob("initiative-*") if x.is_dir()])))
-        return
-    if mode == "finish":
-        if args[0] != "ask":
-            saved = json.loads((out / "activation.json").read_text())
-            if saved["runner"] != runner or saved["node"] != node or saved["attempt"] != int(out.name[8:]):
-                fail("Wrong activation")
-            check_toolkit(Path(saved["toolkit"]), lock, node, home)
-        finish(out, spec, args)
-        return
     marker = out / "activation.json"
-    bind = node == "ai-bind-toolkit"
-    if bind:
-        slug = select(repo, args[0] if args else "")
-    else:
-        slug = json.loads((base / "selection.json").read_text())["slug"]
     if marker.is_file():
         saved = json.loads(marker.read_text())
-        if saved.get("initiative") != "_bmad-output/" + slug or saved.get("node") != node:
+        if (saved["initiative"] != "_bmad-output/" + slug or saved["node"] != node
+                or saved["runner"] != runner or saved["attempt"] != int(out.name[8:])):
             fail("Stale activation")
+        for skill in lock["nodes"][node]:
+            expected = lock["packages"][skill]
+            if hashes(catalog / expected["ref"]) != expected["files"]:
+                fail(f"Changed skill: {skill}")
         check_toolkit(Path(saved["toolkit"]), lock, node, home)
         print(marker.read_text())
         return
@@ -238,22 +207,60 @@ def main():
     refs = install(root, catalog, lock, node)
     shutil.copytree(package, root / "flows")
     configure(root, repo, slug)
-    if bind:
-        if base.exists():
-            fail("Toolkit already bound for this RUN")
-        (root / "selection.json").write_text(json.dumps(dict(repo=repo.name, slug=slug)))
-        root.rename(base)
-        root = base
-        info = dict(node=node, attempt=int(out.name[8:]), initiative="_bmad-output/" + slug, files={})
-    else:
-        env = environment(root, run, repo, slug)
-        subprocess.run(["bash", "-ec", '. flows/bmad-offline.sh; exec uv run --no-project --python "$UV_PYTHON" python -B flows/activate.py "$1"',
-                        "activate", out], env=env, cwd=root, check=True, stdout=subprocess.DEVNULL)
-        info = json.loads((out / "role.json").read_text())
-    info.update(toolkit=str(root), checkout=repo.name, skills=refs, runner=package.name)
-    info.update(briefing(out, root, repo, spec))
+    env = environment(root, run, repo, slug)
+    subprocess.run(["bash", "-ec", '. flows/bmad-offline.sh; exec uv run --no-project --python "$UV_PYTHON" python -B flows/activate.py "$1"',
+                    "activate", out], env=env, cwd=root, check=True, stdout=subprocess.DEVNULL)
+    info = json.loads((out / "role.json").read_text())
+    info.update(toolkit=str(root), checkout=repo.name, skills=refs, runner=runner)
+    info.update(briefing(out, root, repo, lock["tasks"][node]))
     marker.write_text(json.dumps(info, ensure_ascii=False))
     print(marker.read_text())
+
+
+def main():
+    run = Path.cwd().resolve()
+    repo = checkout(run)
+    package = Path(__file__).absolute().parent
+    home = run / ".hgsdlc"
+    base = home / "bmad-planning"
+    if home.resolve() != home or base.resolve() != base:
+        fail("Invalid RUN directory")
+    if sys.argv[1] == "activate":
+        _, _, node = sys.argv
+        binding = json.loads((base / "selection.json").read_text())
+        runner, pin = binding["runner"], binding["pin"]
+        if package != base / "flows" or binding["repo"] != repo.name:
+            fail("Wrong runtime or project")
+        check_package(package, pin)
+        lock = json.loads((package / "bindings.json").read_text())
+        activate(run, repo, package, lock, node, binding["slug"], runner, pin)
+        return
+
+    _, pin, runner, mode, node, stage, attempts = sys.argv
+    check_package(package, pin)
+    lock = json.loads((package / "bindings.json").read_text())
+    if mode != "verify":
+        fail("Unknown operation")
+    if stage == "baseline":
+        if package != run / ("." + lock["provider"]) / "skills" / runner:
+            fail("Wrong bootstrap package")
+        bootstrap(run, repo, package, runner, pin, lock, json.loads(attempts)[BIND])
+        package = base / "flows"
+    if package != base / "flows":
+        fail("Unexpected command source")
+    binding = json.loads((base / "selection.json").read_text())
+    slug = select(repo, binding["slug"])
+    if binding != dict(repo=repo.name, slug=slug, runner=runner, pin=pin):
+        fail("Invalid binding")
+    check_toolkit(base, lock, BIND, home)
+    env = environment(base, run, repo, slug)
+    env.update(BMAD_RUNNER=runner, BMAD_PIN=pin)
+    if stage == "baseline":
+        subprocess.run(["uv", "run", "--script", package / "prepare.py"], check=True,
+                       cwd=run, env=dict(env, HOME=os.environ["HOME"]))
+    subprocess.run(["bash", "-ec", '. "$1"; shift; exec uv run --script "$@"',
+                    "verify", package / "bmad-offline.sh", package / "verify.py", stage, node, attempts],
+                   env=env, cwd=run, check=True)
 
 
 if __name__ == "__main__":

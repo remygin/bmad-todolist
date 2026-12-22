@@ -152,7 +152,7 @@ class PlanningChecks(unittest.TestCase):
                                     covers=["E04-REQ-01"], refine=True, refined=False, after=[])], epics=[]), {}
         self.write("command-collect-feedback", "feedback.json", dict(marker="new-marker"))
         node = "ai-decompose-epics"
-        data = dict(status="done", step_id=node, attempt=1, route="on_success")
+        data = dict(status="done", step_id=node, attempt=1)
         self.write(node, "step-summary.json", data)
         self.write(node, "breakdown.md", "old-marker\nPrevious content")
         draft = self.write("ai-draft-stories", "tickets.toml", "[[entry]]\nid=1\nui=false\nui_reason='API'\n")
@@ -235,7 +235,7 @@ class PlanningChecks(unittest.TestCase):
     def test_graph_routes_and_role_boundaries(self):
         flow = verify.yaml.safe_load(Path(__file__).with_name("planning-v7.yaml").read_text())
         nodes = {n["id"]: n for n in flow["nodes"]}
-        self.assertEqual(flow["version"], "0.6")
+        self.assertEqual(flow["version"], "0.7")
         seen = set()
         queue = [flow["start_node_id"]]
         while queue:
@@ -246,8 +246,6 @@ class PlanningChecks(unittest.TestCase):
             data = nodes[node]
             if data["type"] == "ai":
                 self.assertEqual(data["clarification"], dict(enabled=True, assignee="TEAM_MEMBER"))
-                for command in ("activate", "finish"):
-                    self.assertIn(f" {command} {node}", data["instruction"])
                 if node != "ai-bind-toolkit":
                     self.assertIn(verify.activate.profile(node)[0], data["instruction"])
             for ref in data["execution_context"]:
@@ -255,7 +253,9 @@ class PlanningChecks(unittest.TestCase):
                 self.assertIn(ref["path"], paths | {"step-summary.json"})
             queue += [r["transition"] for k, r in data.items() if k.startswith("on_")]
         self.assertEqual(seen, set(nodes))
-        self.assertEqual(nodes["ai-apply-change-proposal"]["on_success"]["transition"], "ai-initiative-prd")
+        guard = nodes[nodes["ai-apply-change-proposal"]["on_success"]["transition"]]
+        self.assertEqual(guard["type"], "command")
+        self.assertEqual(guard["on_success"]["transition"], "ai-initiative-prd")
         self.assertEqual(nodes["ai-ux-design"]["on_success"]["transition"], "ai-architecture-delta")
         self.assertEqual(nodes["human-approve-split"]["on_approve"]["transition"], "ai-decompose-epics")
 

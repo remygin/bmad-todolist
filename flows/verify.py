@@ -13,6 +13,7 @@ import tomllib
 
 import yaml
 import activate
+import launch
 from activate import sha as digest
 
 RUNTIME = Path(__file__).resolve().parents[1]
@@ -159,6 +160,18 @@ def owned(name, owner):
 
 
 def verify_activation(out, initiative):
+    # A missing or mismatched binding cannot be repaired by revising a planning document.
+    try:
+        check_activation(out, initiative)
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        raise BindingError(str(exc)) from exc
+
+
+class BindingError(ValueError):
+    """Stop the run instead of routing a skill error into product rework."""
+
+
+def check_activation(out, initiative):
     node = out.parent.name
     skill, mode, *templates = activate.profile(node)
     receipt = json.loads((out / "activation.json").read_text())
@@ -168,8 +181,15 @@ def verify_activation(out, initiative):
     require(receipt["runner"] == os.environ["BMAD_RUNNER"]
             and receipt["skills"] == {s: lock["packages"][s]["ref"] for s in lock["nodes"][node]},
             f"Missing platform binding: {node}")
-    if node == "ai-bind-toolkit":
-        return
+    toolkit = Path(receipt["toolkit"])
+    require(receipt["entrypoint"] == str(toolkit / ".agents/skills" / skill / "SKILL.md")
+            and receipt["output_dir"] == str(out.resolve()) and receipt["project"] == str(ROOT),
+            f"Wrong role path or project: {node}")
+    launch.check_toolkit(toolkit, lock, node, RUNTIME.parent)
+    launch.check_package(toolkit / "flows", os.environ["BMAD_PIN"])
+    role = json.loads((out / "role.json").read_text())
+    require(all(role.get(k) == receipt[k] for k in ("node", "attempt", "initiative", "skill", "mode", "files")),
+            f"Role receipt mismatch: {node}")
     require(receipt["skill"] == skill and receipt["mode"] == mode, f"Wrong skill mode: {node}")
     expected = {"workflow.md", "store.json"} if skill == activate.PO else {skill + ".json"}
     if templates:
@@ -347,13 +367,16 @@ def run(stage, nodes, attempt):
         return collect_feedback(nodes, attempt["round"])
     folder = OUTPUT / os.environ["BMAD_INITIATIVE"]
     require(folder.resolve() == folder, "Unexpected initiative link")
+    if stage == "bindings":
+        for node, number in attempt.items():
+            verify_activation(nodes / node / f"attempt-{number}", relative(folder))
+        return dict(runner=os.environ["BMAD_RUNNER"], attempts=attempt)
     if stage == "baseline":
         for module, version in (("core-tools", "7.2.1"), ("method", "7.2.1"), ("tea", "4.10.3")):
             config = tomllib.loads((SKILLS / ("bmod-" + module) / "bmod.toml").read_text())["bmod"]
             require(config["version"] == version, f"{module} requires {version}")
 
         require(activate.config() == relative(folder), "Configuration mismatch")
-        verify_activation(nodes / "ai-bind-toolkit" / f"attempt-{attempt['ai-bind-toolkit']}", relative(folder))
         if not folder.exists():
             return dict(initiative=relative(folder), files={}, completed={}, ids=[], epics=[],
                         journals={}, create=True)
@@ -499,7 +522,7 @@ def run(stage, nodes, attempt):
         node = "ai-decompose-epics"
         summary = read(node, "step-summary.json")
         require(summary.get("step_id") == node and summary.get("attempt") == attempt[node]
-                and summary.get("status") == "done" and summary.get("route") == "on_success",
+                and summary.get("status") == "done" and summary.get("route", "on_success") == "on_success",
                 "Missing or stale decomposition summary")
         feedback = read("command-collect-feedback", "feedback.json")
         body = artifact(node, "breakdown.md").read_text()
@@ -553,7 +576,7 @@ if __name__ == "__main__":
             (out / "stories.md").write_text(story_review(data["stories"]))
         summary["actions"] = [f"BMAD {stage} OK"]
     except (ValueError, KeyError, TypeError, yaml.YAMLError, OSError, subprocess.SubprocessError) as err:
-        if stage in ("baseline", "feedback"):
+        if isinstance(err, BindingError) or stage in ("baseline", "feedback", "bindings"):
             raise
         route = "on_redesign" if isinstance(err, DesignChanged) else "on_rework"
         summary.update(route=route, actions=[str(err)], rework_instruction=str(err))

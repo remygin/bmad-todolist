@@ -14,7 +14,7 @@ COMMON = ["bmad", "bmod-method", "bmod-core-tools"]
 DOCS = ["bmad-facilitate", "bmad-review"]
 BIND = "ai-bind-toolkit"
 PROVIDER = "codex"
-VERSIONS = {RUNNER: "0.6", TEA: "4.10.3", "bmod-tea": "4.10.3"}
+VERSIONS = {RUNNER: "0.7", TEA: "4.10.3", "bmod-tea": "4.10.3"}
 
 
 def dependencies(node):
@@ -61,14 +61,7 @@ def packages(nodes, provider):
     tools = {name: (HERE / name).read_text() for name in
              ("launch.py", "activate.py", "prepare.py", "verify.py", "bmad-offline.sh")}
     tools["bindings.json"] = json.dumps(lock, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
-    tools["SKILL.md"] = """---
-name: bmad-planning-runtime
-description: HGSDLC Planning 0.6. Изолированная активация BMAD 7.2.1 и TEA 4.10.3.
----
-Выполни команду шага из исходного рабочего каталога. Используй только точные пакеты из bindings.json.
-Следуй SKILL.md выбранной роли в подготовленном каталоге. При несовпадении версии,
-хеша или состава файлов остановись. Не используй навыки проекта или профиля.
-"""
+    tools["SKILL.md"] = (HERE / "runtime/SKILL.md").read_text()
     runner = ref(RUNNER, provider, tools)
     result[runner] = tools
     return result, runner, {n: [closure[s]["ref"] for s in seq] + [runner] for n, seq in roles.items()}
@@ -81,7 +74,7 @@ def publish_skills(api, provider, packages):
         if ident not in existing:
             data = dict(name=ident, skill_id=ident, coding_agent=provider, scope="team", team_code="HGDLC", platform_code="BACK",
                         tags=["bmad", "planning"], skill_kind="plan", lifecycle_status="active",
-                        description=f"Planning 0.6 · {provider} · {ident}", publish=True, release=False,
+                        description=f"Planning 0.7 · {provider} · {ident}", publish=True, release=False,
                         resource_version=0, files=[dict(path=k, text_content=v, is_executable=False)
                                                    for k, v in files.items()])
             saved = api(f"skills/{ident}/save", data)
@@ -121,41 +114,18 @@ def build():
     bundle, runner, bindings = packages(flow["nodes"], provider)
     files = bundle[runner]
     pin = hashlib.sha256(json.dumps(manifest(files), sort_keys=True).encode()).hexdigest()
-    launch = f"python3 -I -B .{provider}/skills/{runner}/launch.py {pin} {runner}"
     for node in flow["nodes"]:
         name = node["id"]
         if node["type"] == "ai":
             node["skill_refs"] = bindings[name]
-            work = node["instruction"].split("Задание шага\n", 1)[-1]
-            start = f"{launch} activate {name}"
-            if name == BIND:
-                start = f"{launch} list {name}\nПосле выбора выполни следующую команду, заменив последний аргумент именем инициативы.\n{start} initiative-<slug>"
-            routes = [k for k in node if k.startswith("on_")]
-            end = f"{launch} finish {name}"
-            contract = f"""Начни из исходного рабочего каталога, где находятся скрытая папка .{provider} и репозиторий. Выполни команду целиком.
-{start}
-Скрипт сам определяет проект и попытку, проверяет версии и создаёт activation.json. При HALT, несовпадении или ошибке остановись, сообщи причину. Не подменяй файлы и не устанавливай пакеты.
-Ответ команды — карта этого шага. project — корень исходников, initiative — путь внутри него. inputs — точные пути к входам по имени автора и файла. Прочитай эти входы и применимые замечания feedback. outputs — точные пути для записи результатов. activation.json уже заполнен. Все пути в документах проекта указывай от project.
-Только планирование. Сохрани код, историю, настройки и закрытые задачи. Без публикации. Не используй BMAD из репозитория, домашнего каталога или сети. Учитывай правила проекта по предметной области и коду. Установку инструментов проекта пропусти.
-"""
-            if name != BIND:
-                role = profile(name)[0]
-                contract += f"""Работай как {role}. Открой SKILL.md по пути entrypoint. Следуй ему с учётом уже выполненной активации. Используй готовые результаты из files в output_dir, повторно не запускай их генерацию. toolkit — изолированный корень для всех скриптов и относительных ссылок BMAD, включая .agents/skills и _bmad. В нём _bmad-output ведёт к результатам проекта. Перед каждой командой BMAD из каталога toolkit выполни в той же оболочке . flows/bmad-offline.sh. Для tickets.py передавай --project-root "$PWD" перед действием. Другие навыки вызывай только по точному пути toolkit/.agents/skills/<имя>/SKILL.md и только если имя есть в skills. Если нужного навыка нет, остановись и сообщи его имя.
-"""
-            contract += f"""Если нужен ответ, задай один вопрос командой ниже из исходного рабочего каталога. Подставь вопрос и варианты как отдельные аргументы. Для свободного ответа убери варианты. Заверши ход, после ответа продолжи. Не спрашивай о решённом.
-{end} ask 'Вопрос' 'Вариант 1' 'Вариант 2'
-После записи файлов из outputs заверши шаг командой из исходного каталога. Замени текст в кавычках описанием результата. На месте on_success укажи подходящий маршрут из списка {", ".join(routes)}. Скрипт проверит файлы и сам запишет итог шага. Не оформляй его вручную.
-{end} on_success 'Что сделано и проверено'
-Задание шага
-"""
-            node["instruction"] = contract + work
         elif node["type"] == "command" and name != "command-init-git-submodules":
             args = node["instruction"].strip().split("verify " + name + " ")[-1]
             check = manifest(files)["launch.py"]
+            source = f".{provider}/skills/{runner}" if name == "command-baseline" else ".hgsdlc/bmad-planning/flows"
             node["instruction"] = f"""set -eu
 if [ ! -d .hgsdlc/nodes ] && [ -d ../.hgsdlc/nodes ]; then cd ..; fi
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-tool=.hgsdlc/bmad-planning/flows/launch.py
+tool={source}/launch.py
 python3 -I -B -c 'import hashlib,sys;sys.exit(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()!=sys.argv[2])' "$tool" {check}
 python3 -I -B "$tool" {pin} {runner} verify {name} {args}
 """
