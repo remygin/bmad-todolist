@@ -39,6 +39,7 @@ class PlanningChecks(unittest.TestCase):
             change.start()
             self.addCleanup(change.stop)
         self.folder = self.root / "initiative-test"
+        self.enterContext(patch.dict("os.environ", BMAD_INITIATIVE=self.folder.name))
         self.epic = self.folder / "tickets/epic-test"
         self.epic.mkdir(parents=True)
         self.scope = dict(epic="epic-test", ui=False, prd=False, architecture=False, reason="API only")
@@ -234,7 +235,7 @@ class PlanningChecks(unittest.TestCase):
     def test_graph_routes_and_role_boundaries(self):
         flow = verify.yaml.safe_load(Path(__file__).with_name("planning-v7.yaml").read_text())
         nodes = {n["id"]: n for n in flow["nodes"]}
-        self.assertEqual(flow["version"], "0.5")
+        self.assertEqual(flow["version"], "0.6")
         seen = set()
         queue = [flow["start_node_id"]]
         while queue:
@@ -245,8 +246,10 @@ class PlanningChecks(unittest.TestCase):
             data = nodes[node]
             if data["type"] == "ai":
                 self.assertEqual(data["clarification"], dict(enabled=True, assignee="TEAM_MEMBER"))
-                self.assertIn("activate.py", data["instruction"])
-                self.assertIn(verify.activate.profile(node)[0], data["instruction"])
+                for command in ("activate", "finish"):
+                    self.assertIn(f" {command} {node}", data["instruction"])
+                if node != "ai-bind-toolkit":
+                    self.assertIn(verify.activate.profile(node)[0], data["instruction"])
             for ref in data["execution_context"]:
                 paths = {f["path"] for f in nodes[ref["node_id"]]["produced_artifacts"]}
                 self.assertIn(ref["path"], paths | {"step-summary.json"})

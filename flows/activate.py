@@ -1,5 +1,6 @@
 """Start the installed BMAD role once per HGSDLC attempt, keeping evidence outside Git."""
 import hashlib
+import os
 import json
 from pathlib import Path
 import re
@@ -46,25 +47,21 @@ def config():
                                 "--key", "modules.tea.test_artifacts"))
     output = ROOT / "_bmad-output"
     for key, path in (("core.output_folder", output), ("modules.tea.test_artifacts", output / "test-artifacts")):
-        if (ROOT / values[key].replace("{project-root}", str(ROOT))).resolve() != path:
+        if (ROOT / values[key].replace("{project-root}", str(ROOT))).resolve() != path.resolve():
             raise ValueError(f"{key} conflicts with project artifact paths")
-    roots = list(output.glob("initiative-*/tickets/tickets.toml"))
-    if len(roots) != 1:
-        raise ValueError("Expected one local initiative")
-    folder = roots[0].parent.parent
     active = values.get("core.active_initiative")
-    if folder.resolve() != folder or (active and active != folder.name):
+    if not active or active != os.environ.get("BMAD_INITIATIVE"):
         raise ValueError("Conflicting active initiative")
-    return str(folder.relative_to(ROOT))
+    return "_bmad-output/" + active
 
 
 def activate(out):
-    if Path.cwd() != ROOT or out.parent.parent != ROOT.parent / ".hgsdlc/nodes":
+    if Path.cwd() != ROOT or out.parent.parent != Path(os.environ["BMAD_RUN"]) / ".hgsdlc/nodes":
         raise ValueError("Use the checkout root and the current attempt folder")
     node = out.parent.name
     if not re.fullmatch("attempt-[1-9][0-9]*", out.name) or not node.startswith("ai-"):
         raise ValueError("Invalid attempt")
-    marker = out / "activation.json"
+    marker = out / "role.json"
     if marker.exists():
         print(marker.read_text())
         return

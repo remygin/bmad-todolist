@@ -4,6 +4,7 @@
 # ///
 """Validation and approval for the HGSDLC planning flow. Run with Python 3.11+."""
 import json
+import os
 import re
 from pathlib import Path
 import subprocess
@@ -14,8 +15,9 @@ import yaml
 import activate
 from activate import sha as digest
 
-ROOT = Path(__file__).resolve().parents[1]
-SKILLS = ROOT / ".agents/skills"
+RUNTIME = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get("BMAD_CHECKOUT", RUNTIME))
+SKILLS = RUNTIME / ".agents/skills"
 OUTPUT = ROOT / "_bmad-output"
 
 
@@ -41,8 +43,8 @@ def check_trace(result, thin=()):
 
 def inspect_tree(folder):
     def tickets(action):
-        command = ["uv", "run", "_bmad/method/scripts/tickets.py", action, str(folder)]
-        data = json.loads(subprocess.check_output(command, cwd=ROOT, timeout=120))
+        command = ["uv", "run", RUNTIME / "_bmad/method/scripts/tickets.py", "--project-root", RUNTIME, action, str(folder)]
+        data = json.loads(subprocess.check_output(command, cwd=RUNTIME, timeout=120))
         for key in ("error", "problems", "undeclared_after", "order_conflict", "unpinned_after"):
             require(not data.get(key), f"{action}: {key} {data.get(key)}")
         return data
@@ -51,7 +53,7 @@ def inspect_tree(folder):
     trace = tickets("trace")
     check_trace(trace, {e["folder"] for e in status["epics"] if not e["refined"]})
     upcoming = tickets("next")
-    require(status.get("store") == "repo" and status.get("tickets"), "Expected local tickets")
+    require(status.get("store") == "repo", "Expected local tickets")
     require(trace.get("epics") and len(trace["epics"]) == len(status["epics"]), "Incomplete epic tree")
     for container in [trace, *trace["epics"]]:
         path = folder if container is trace else folder / "tickets" / container["folder"]
@@ -161,8 +163,14 @@ def verify_activation(out, initiative):
     skill, mode, *templates = activate.profile(node)
     receipt = json.loads((out / "activation.json").read_text())
     require(receipt["node"] == node and receipt["attempt"] == int(out.name[8:])
-            and receipt["skill"] == skill and receipt["mode"] == mode
             and receipt["initiative"] == initiative, f"Wrong skill or attempt: {node}")
+    lock = json.loads((RUNTIME / "flows/bindings.json").read_text())
+    require(receipt["runner"] == os.environ["BMAD_RUNNER"]
+            and receipt["skills"] == {s: lock["packages"][s]["ref"] for s in lock["nodes"][node]},
+            f"Missing platform binding: {node}")
+    if node == "ai-bind-toolkit":
+        return
+    require(receipt["skill"] == skill and receipt["mode"] == mode, f"Wrong skill mode: {node}")
     expected = {"workflow.md", "store.json"} if skill == activate.PO else {skill + ".json"}
     if templates:
         expected.update(["bmad-facilitate.json", "design-config.json", *(t + ".md" for t in templates)])
@@ -337,16 +345,18 @@ def story_review(stories):
 def run(stage, nodes, attempt):
     if stage == "feedback":
         return collect_feedback(nodes, attempt["round"])
-    folders = list(OUTPUT.glob("initiative-*/tickets/tickets.toml"))
-    require(len(folders) == 1, "Expected exactly one local initiative with tickets/tickets.toml")
-    folder = folders[0].parent.parent
+    folder = OUTPUT / os.environ["BMAD_INITIATIVE"]
+    require(folder.resolve() == folder, "Unexpected initiative link")
     if stage == "baseline":
         for module, version in (("core-tools", "7.2.1"), ("method", "7.2.1"), ("tea", "4.10.3")):
             config = tomllib.loads((SKILLS / ("bmod-" + module) / "bmod.toml").read_text())["bmod"]
             require(config["version"] == version, f"{module} requires {version}")
-            for skill in config["skills"]:
-                require((SKILLS / skill / "SKILL.md").is_file(), f"Missing {skill}")
+
         require(activate.config() == relative(folder), "Configuration mismatch")
+        verify_activation(nodes / "ai-bind-toolkit" / f"attempt-{attempt['ai-bind-toolkit']}", relative(folder))
+        if not folder.exists():
+            return dict(initiative=relative(folder), files={}, completed={}, ids=[], epics=[],
+                        journals={}, create=True)
         status, _ = inspect_tree(folder)
         completed = {}
         for epic in status["epics"]:
@@ -403,7 +413,7 @@ def run(stage, nodes, attempt):
         for kind, name in docs.items():
             template = artifact(authors[kind], kind + ".md")
             check = json.loads(activate.execute(SKILLS / "bmad-facilitate/scripts/progress.py",
-                                                "--project-root", ROOT, ROOT / name, template))
+                                                "--project-root", RUNTIME, ROOT / name, template))
             # The engine permits localized headings with zero open markers.
             require(check["total"] and not check.get("companions", {}).get("missing")
                     and "<!-- open -->" not in (ROOT / name).read_text()

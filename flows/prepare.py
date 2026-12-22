@@ -28,7 +28,7 @@ def prepare():
     directory = Path(".hgsdlc/bmad-uv").resolve()
     wheels = directory / "wheels"
     wheels.mkdir(parents=True, exist_ok=True)
-    (directory / "python").write_text(f"{sys.version_info.major}.{sys.version_info.minor}\n")
+    (directory / "python").write_text(sys.executable + "\n")
     requirements = sorted({req for path in SCRIPTS for req in dependencies(ROOT / path)})
     source = os.environ.get("BMAD_WHEELHOUSE")
     if source:
