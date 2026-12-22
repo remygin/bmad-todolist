@@ -1,0 +1,1402 @@
+id: bmad-v7-brownfield-feature-planning
+version: "0.3"
+canonical_name: bmad-v7-brownfield-feature-planning@0.3
+title: BMAD 7 · Планирование фичи в существующем проекте
+description: BMAD Method 7.2.1 и TEA 4.10.3. Анализ, PRD, архитектура, дерево задач, проверка готовности, согласование изменений и HTML по эпикам. Одна локальная инициатива. Нужен flows/verify.py из проекта.
+start_node_id: command-init-git-submodules
+failure_node_id: terminal-complete
+fail_on_missing_declared_output: true
+fail_on_missing_expected_mutation: false
+multirepository: false
+nodes:
+  - id: command-init-git-submodules
+    title: Инициализировать Git submodules
+    type: command
+    execution_context: []
+    instruction: |
+      set -u
+      export GIT_TERMINAL_PROMPT=0
+      # Платформа запускает command-ноду либо из корня run-workspace, либо из каталога
+      # первичного репозитория (<runRoot>/<alias>), поэтому корень ищем по .hgsdlc,
+      # а репозитории берём из всех подкаталогов этого корня.
+      # Каждый сетевой вызов git обязан иметь потолок времени: полумёртвый хост даёт
+      # два режима зависания — дропнутый SYN молчит ~130 c, а установленный TCP без
+      # SSH-баннера держит connect вечно. BatchMode запрещает любые интерактивные
+      # вопросы; accept-new сам принимает новые хосты и сразу ругается на подменённый
+      # ключ; ConnectTimeout ограничивает TCP-connect и баннер-обмен; ServerAlive*
+      # убивает замерший обмен после коннекта.
+      # Инструкция рендерится FreeMarker — шаблонных обращений в фигурных скобках
+      # тут нет, только $var, $(...) и $((...)).
+      export GIT_SSH_COMMAND='ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=3'
+
+      if command -v timeout >/dev/null 2>&1; then
+        bounded() { local secs=$1; shift; timeout "$secs" "$@"; }
+      else
+        bounded() { local secs=$1; shift; "$@"; }
+      fi
+
+      host_port_of_url() {
+        local url=$1 rest hp host port
+        url=$1
+        case "$url" in
+          *://*)
+            rest=$(printf '%s' "$url" | sed -E 's#^[a-zA-Z0-9+.-]+://##')
+            hp=$(printf '%s' "$rest" | sed -E 's#/.*$##; s#^([^/@]*@)?##')
+            ;;
+          *:*)
+            hp=$(printf '%s' "$url" | sed -E 's#:.*$##; s#^([^/@]*@)?##')
+            ;;
+          *)
+            return 0
+            ;;
+        esac
+        host=$(printf '%s' "$hp" | cut -d: -f1)
+        port=$(printf '%s' "$hp" | cut -s -d: -f2)
+        case "$port" in
+          ''|*[!0-9]*) port='' ;;
+        esac
+        if [ -z "$port" ]; then
+          case "$url" in
+            https://*) port=443 ;;
+            http://*)  port=80 ;;
+            *)         port=22 ;;
+          esac
+        fi
+        [ -n "$host" ] || return 0
+        printf '%s %s\n' "$host" "$port"
+      }
+
+      probe_url() {
+        local url=$1 hp h p
+        url=$1
+        hp=$(host_port_of_url "$url")
+        if [ -z "$hp" ]; then
+          return 0
+        fi
+        read -r h p <<<"$hp"
+        case " $ok_hosts " in *" $h:$p "*) return 0 ;; esac
+        case " $bad_hosts " in *" $h:$p "*) return 1 ;; esac
+        printf 'probe %s:%s ...\n' "$h" "$p" >&2
+        if bounded 30 git ls-remote "$url" </dev/null >/dev/null 2>&1; then
+          ok_hosts="$ok_hosts $h:$p"
+          return 0
+        fi
+        bad_hosts="$bad_hosts $h:$p"
+        printf 'unreachable: host %s:%s ne otvechaet, ego submoduli propuskayutsya\n' "$h" "$p" >&2
+        return 1
+      }
+
+      root="$PWD"
+      depth=0
+      while [ "$depth" -lt 4 ] && [ ! -d "$root/.hgsdlc" ]; do
+        root=$(dirname "$root")
+        depth=$((depth + 1))
+      done
+      if [ ! -d "$root/.hgsdlc" ]; then
+        root="$PWD"
+      fi
+      printf '%s\n' "cwd: $PWD" "run workspace: $root"
+
+      targets=""
+      for name in "$root"/*; do
+        if [ -f "$name/.gitmodules" ]; then
+          base=$(basename "$name")
+          targets="$targets $base"
+        fi
+      done
+      if [ -z "$targets" ] && [ -f .gitmodules ]; then
+        targets="."
+        root="$PWD"
+      fi
+
+      if [ -z "$targets" ]; then
+        printf '%s\n' 'No .gitmodules in workspace repositories; submodule initialization skipped.' >&2
+        exit 0
+      fi
+
+      printf '%s\n' "repositories with .gitmodules:$targets" >&2
+
+      status=0
+      for repo in $targets; do
+        printf '=== repository: %s\n' "$repo" >&2
+        ( cd "$root/$repo" && git submodule sync --recursive >/dev/null 2>&1 )
+
+        ok_hosts=""
+        bad_hosts=""
+        reachable_paths=""
+        bad_paths=""
+
+        while read -r _key url; do
+          [ -n "$url" ] || continue
+          name=$(printf '%s' "$_key" | sed -E 's/^submodule\.//; s/\.url$//')
+          path=$( cd "$root/$repo" && git config -f .gitmodules --get "submodule.$name.path" )
+          [ -n "$path" ] || continue
+          if probe_url "$url"; then
+            reachable_paths="$reachable_paths $path"
+          else
+            bad_paths="$bad_paths $path"
+          fi
+        done < <( cd "$root/$repo" && git config -f .gitmodules --get-regexp '^submodule\..*\.url$' )
+
+        if [ -n "$bad_paths" ]; then
+          printf '%s\n' "unavailable:$bad_paths" >&2
+        fi
+
+        if [ -n "$reachable_paths" ]; then
+          if ! ( cd "$root/$repo" && bounded 2700 git submodule update --init --force --recursive --jobs 4 -- $reachable_paths ); then
+            printf '%s\n' 'WARN: общий проход завершился с ошибкой, повторяю по одному сабмодулю' >&2
+            ok_list=""
+            retry_bad=""
+            for spath in $reachable_paths; do
+              if ( cd "$root/$repo" && bounded 900 git submodule update --init --force --recursive -- "$spath" >/dev/null 2>&1 ); then
+                ok_list="$ok_list $spath"
+              else
+                retry_bad="$retry_bad $spath"
+              fi
+            done
+            [ -n "$ok_list" ] || ok_list=' none'
+            printf '%s\n' "initialized:$ok_list" >&2
+            all_bad=""
+            for b in $retry_bad $bad_paths; do
+              case " $all_bad " in *" $b "*) ;; *) all_bad="$all_bad $b" ;; esac
+            done
+            [ -n "$all_bad" ] || all_bad=' none'
+            printf '%s\n' "unavailable:$all_bad" >&2
+          fi
+        fi
+
+        empty=""
+        while read -r _key path; do
+          [ -n "$path" ] || continue
+          count=$(find "$root/$repo/$path" -mindepth 1 -maxdepth 1 ! -name .git 2>/dev/null | wc -l | tr -d ' ')
+          [ "$count" = "0" ] && empty="$empty $path"
+        done < <( cd "$root/$repo" && git config -f .gitmodules --get-regexp '^submodule\..*\.path$' )
+
+        if [ -n "$empty" ]; then
+          printf '%s\n' "EMPTY (по этим контурам сверка кодом недоступна):$empty" >&2
+        else
+          printf '%s\n' 'EMPTY: нет — все объявленные сабмодули имеют содержимое' >&2
+        fi
+
+        filled=$(find "$root/$repo" -mindepth 2 -maxdepth 2 -name .git 2>/dev/null | wc -l | tr -d ' ')
+        if [ "$filled" = "0" ]; then
+          if [ -n "$reachable_paths" ]; then
+            printf '%s\n' "ERROR: в $repo не инициализирован ни один сабмодуль, хотя хосты отвечали; проверь права и URL" >&2
+            status=1
+          elif [ -n "$bad_paths" ]; then
+            printf '%s\n' "WARN: в $repo все хосты сабмодулей недоступны:$bad_hosts — флоу продолжается; сверка кода только по основному репозиторию (unavailable:$bad_paths)" >&2
+          else
+            printf '%s\n' "WARN: в $repo .gitmodules без валидных инициализируемых записей — пропускаю" >&2
+          fi
+        fi
+      done
+
+      for repo in $targets; do
+        ( cd "$root/$repo" && git submodule status --recursive | sed "s/^/submodule($repo): /" )
+      done
+
+      exit "$status"
+    produced_artifacts: []
+    expected_mutations: []
+    on_success:
+      transition: command-baseline
+  - id: command-baseline
+    title: Проверить BMAD и сохранить исходное состояние
+    type: command
+    on_success:
+      transition: ai-analyze-feature
+    execution_context: []
+    instruction: |
+      set -eu
+      # .hgsdlc/nodes находится в корне RUN, рядом с репозиторием.
+      set -- */flows/verify.py
+      [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "Expected one flows/verify.py" >&2; exit 1; }
+      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+      uv run --script "$1" baseline command-baseline '{}'
+    produced_artifacts:
+      - scope: run
+        path: baseline.json
+        required: true
+    expected_mutations: []
+  - id: ai-analyze-feature
+    title: Проанализировать фичу и её влияние на продукт
+    type: ai
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-baseline
+        path: baseline.json
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-update-prd
+        path: node-result.json
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-validate-prd
+        path: node-result.json
+    instruction: |
+      Работай в единственном репозитории RUN с _bmad/config.toml и единственной инициативой в _bmad-output/initiative-*/. Пути проекта считай от корня репозитория. Прочитай AGENTS.md и .agents/skills/bmad-agent-analyst/SKILL.md, используй локальные правила и шаблоны BMAD 7.2.1. Работай только с планированием. Не меняй код, архив, завершённые задачи, планы реализации и настройки. Не публикуй задачи и не отправляй коммиты.
+      <#assign gate = step["human-confirm-feature-analysis"]!{} />
+      Учти последнее решение человека, комментарий и запрос на доработку.
+      ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
+      Запрос пользователя
+      ${run.feature_request}
+      Сверь запрос с baseline.json, действующим PRD, архитектурой, требованиями и кодом. В feature-analysis.md запиши feature_slug, цель, границы, сценарии, исключения, ответы, критерии, затронутые ID, ссылки на источники, изменения и риски. Укажи путь и режим PRD. Сохрани подтверждённые решения при возврате из PRD. Не принимай текущее поведение за требование к новой фиче.
+      Каждый нерешённый продуктовый вопрос, включая допущения, уточняй по одному через step-summary.json со status needs_input без route. Укажи фактические step_id, attempt и actions. В clarification.form задай kind human-form, version "1", title и fields. Для вариантов используй необязательный radio с options и отдельный необязательный textarea «Свой ответ», у обоих value null и разные id. Достаточно одного свободного ответа. Без вариантов используй обязательный textarea. Дождись ответа в этой сессии, учти уже принятые решения.
+      Артефакты RUN пиши рядом со step-summary.json в каталоге текущей попытки. В конце запиши step-summary.json по схеме платформы с фактическими step_id, attempt, actions и status done.
+    routing_type: static
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_SUMMARY_VALIDATION_FAILED
+        - TRANSITION_NOT_FOUND
+        - ACP_REQUEST_FAILED
+        - NODE_VALIDATION_FAILED
+      attempts: 7
+    produced_artifacts:
+      - scope: run
+        path: feature-analysis.md
+        required: true
+    expected_mutations: []
+    on_success:
+      transition: human-confirm-feature-analysis
+  - id: human-confirm-feature-analysis
+    title: Согласовать анализ фичи
+    type: human_approval
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-analyze-feature
+        path: feature-analysis.md
+    instruction: |
+      Проверьте цель, границы, критерии и ответы в feature-analysis.md. Выберите Approve для согласования или Rework с конкретными замечаниями для возврата на доработку.
+    assignee: TEAM_MEMBER
+    produced_artifacts: []
+    expected_mutations: []
+    on_approve:
+      transition: ai-update-prd
+    on_rework:
+      transition: ai-analyze-feature
+  - id: ai-update-prd
+    title: Обновить PRD по согласованной фиче
+    type: ai
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-analyze-feature
+        path: feature-analysis.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-validate-prd
+        path: validation-report.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-finalize-prd
+        path: step-summary.json
+    instruction: |
+      Работай в единственном репозитории RUN с _bmad/config.toml и единственной инициативой в _bmad-output/initiative-*/. Пути проекта считай от корня репозитория. Прочитай AGENTS.md и .agents/skills/bmad-agent-pm/SKILL.md, используй локальные правила и шаблоны BMAD 7.2.1. Работай только с планированием. Не меняй код, архив, завершённые задачи, планы реализации и настройки. Не публикуй задачи и не отправляй коммиты.
+      <#assign gate = step["human-approve-prd-draft"]!{} />
+      Учти последнее решение человека, комментарий и запрос на доработку.
+      ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
+      Подготовь черновик PRD по утверждённому анализу. Сохрани существующие FR и историю. Для одной новой возможности используй template-prd-epic.md, для нескольких обнови PRD инициативы по template-prd.md. Шаблоны в .agents/skills/bmod-method/doc-templates/. Новый документ размещай в инициативе в одноимённом каталоге prd-epic-<slug>/<имя каталога>.md. Согласуй связи с родительским PRD. Веди .memlog.md рядом. В summary укажи prd (путь проекта), изменения и SHA-256 черновика. Сохрани копию в draft.md для проверки и выбери on_success. Если анализ неполон, укажи blocker_reason и on_blocked без фиктивного документа.
+      Каждый нерешённый продуктовый вопрос, включая допущения, уточняй по одному через step-summary.json со status needs_input без route. Укажи фактические step_id, attempt и actions. В clarification.form задай kind human-form, version "1", title и fields. Для вариантов используй необязательный radio с options и отдельный необязательный textarea «Свой ответ», у обоих value null и разные id. Достаточно одного свободного ответа. Без вариантов используй обязательный textarea. Дождись ответа в этой сессии, учти уже принятые решения.
+      Артефакты RUN пиши рядом со step-summary.json в каталоге текущей попытки. В конце запиши step-summary.json по схеме платформы с фактическими step_id, attempt, actions и status done. Укажи route. Скопируй итоговый JSON без изменений в node-result.json.
+    routing_type: dynamic
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_SUMMARY_VALIDATION_FAILED
+        - TRANSITION_NOT_FOUND
+        - ACP_REQUEST_FAILED
+        - NODE_VALIDATION_FAILED
+      attempts: 7
+    produced_artifacts:
+      - scope: run
+        path: node-result.json
+        required: true
+      - scope: run
+        path: draft.md
+        required: false
+    expected_mutations: []
+    on_success:
+      transition: ai-validate-prd
+    on_blocked:
+      transition: ai-analyze-feature
+      max_loop_count: 3
+  - id: ai-validate-prd
+    title: Проверить требования и сценарии PRD
+    type: ai
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-analyze-feature
+        path: feature-analysis.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-update-prd
+        path: node-result.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-update-prd
+        path: draft.md
+    instruction: |
+      Работай в единственном репозитории RUN с _bmad/config.toml и единственной инициативой в _bmad-output/initiative-*/. Пути проекта считай от корня репозитория. Прочитай AGENTS.md и .agents/skills/bmad-agent-pm/SKILL.md, используй локальные правила и шаблоны BMAD 7.2.1. Работай только с планированием. Не меняй код, архив, завершённые задачи, планы реализации и настройки. Не публикуй задачи и не отправляй коммиты.
+      Проверь черновик по rubric-planning.md и анализу. Запусти uv run _bmad/method/scripts/spec_lint.py для PRD. Сверь ID, сценарии, измеримость, ограничения и соответствие файла хешу. Запиши validation-report.md с результатами, замечаниями и ссылками. on_success при готовности, on_revise_prd для правок текста, on_blocked для пересмотра анализа. Укажи причину возврата.
+      Каждый нерешённый продуктовый вопрос, включая допущения, уточняй по одному через step-summary.json со status needs_input без route. Укажи фактические step_id, attempt и actions. В clarification.form задай kind human-form, version "1", title и fields. Для вариантов используй необязательный radio с options и отдельный необязательный textarea «Свой ответ», у обоих value null и разные id. Достаточно одного свободного ответа. Без вариантов используй обязательный textarea. Дождись ответа в этой сессии, учти уже принятые решения.
+      Артефакты RUN пиши рядом со step-summary.json в каталоге текущей попытки. В конце запиши step-summary.json по схеме платформы с фактическими step_id, attempt, actions и status done. Укажи route. Скопируй итоговый JSON без изменений в node-result.json.
+    routing_type: dynamic
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_SUMMARY_VALIDATION_FAILED
+        - TRANSITION_NOT_FOUND
+        - ACP_REQUEST_FAILED
+        - NODE_VALIDATION_FAILED
+      attempts: 7
+    produced_artifacts:
+      - scope: run
+        path: node-result.json
+        required: true
+      - scope: run
+        path: validation-report.md
+        required: true
+    expected_mutations: []
+    on_success:
+      transition: human-approve-prd-draft
+    on_blocked:
+      transition: ai-analyze-feature
+      max_loop_count: 3
+    on_revise_prd:
+      transition: ai-update-prd
+      max_loop_count: 3
+      keep_changes: true
+  - id: human-approve-prd-draft
+    title: Гейт «PRD проверен и готов к финализации»
+    type: human_approval
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-analyze-feature
+        path: feature-analysis.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-update-prd
+        path: node-result.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-update-prd
+        path: draft.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-validate-prd
+        path: validation-report.md
+    instruction: |
+      Сверьте draft.md с запросом и отчётом проверки. Подтвердите именно эту версию требований. Выберите Approve для согласования или Rework с конкретными замечаниями для возврата на доработку.
+    produced_artifacts: []
+    expected_mutations: []
+    on_approve:
+      transition: ai-finalize-prd
+    on_rework:
+      transition: ai-update-prd
+  - id: ai-finalize-prd
+    title: Финализировать утверждённый PRD
+    type: ai
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-update-prd
+        path: node-result.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-validate-prd
+        path: node-result.json
+    instruction: |
+      Работай в единственном репозитории RUN с _bmad/config.toml и единственной инициативой в _bmad-output/initiative-*/. Пути проекта считай от корня репозитория. Прочитай AGENTS.md и .agents/skills/bmad-agent-pm/SKILL.md, используй локальные правила и шаблоны BMAD 7.2.1. Работай только с планированием. Не меняй код, архив, завершённые задачи, планы реализации и настройки. Не публикуй задачи и не отправляй коммиты.
+      <#assign gate = step["human-approve-prd-draft"]!{} />
+      Учти последнее решение человека, комментарий и запрос на доработку.
+      ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
+      Сверь Approve, результат проверки и SHA-256 черновика. При расхождении укажи blocker_reason и on_blocked. Иначе поставь status final, обнови .memlog.md, не меняй согласованный текст. Укажи путь prd и итоговый SHA-256, выбери on_success.
+      Каждый нерешённый продуктовый вопрос, включая допущения, уточняй по одному через step-summary.json со status needs_input без route. Укажи фактические step_id, attempt и actions. В clarification.form задай kind human-form, version "1", title и fields. Для вариантов используй необязательный radio с options и отдельный необязательный textarea «Свой ответ», у обоих value null и разные id. Достаточно одного свободного ответа. Без вариантов используй обязательный textarea. Дождись ответа в этой сессии, учти уже принятые решения.
+      Артефакты RUN пиши рядом со step-summary.json в каталоге текущей попытки. В конце запиши step-summary.json по схеме платформы с фактическими step_id, attempt, actions и status done. Укажи route. Скопируй итоговый JSON без изменений в node-result.json.
+    routing_type: dynamic
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_SUMMARY_VALIDATION_FAILED
+        - TRANSITION_NOT_FOUND
+        - ACP_REQUEST_FAILED
+        - NODE_VALIDATION_FAILED
+      attempts: 7
+    produced_artifacts:
+      - scope: run
+        path: node-result.json
+        required: true
+    expected_mutations: []
+    on_success:
+      transition: ai-architecture-delta
+    on_blocked:
+      transition: ai-update-prd
+      max_loop_count: 3
+  - id: ai-architecture-delta
+    title: Подготовить и проверить архитектуру фичи
+    type: ai
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-analyze-feature
+        path: feature-analysis.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-finalize-prd
+        path: node-result.json
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-check-architecture-artifacts
+        path: architecture.json
+    instruction: |
+      Работай в единственном репозитории RUN с _bmad/config.toml и единственной инициативой в _bmad-output/initiative-*/. Пути проекта считай от корня репозитория. Прочитай AGENTS.md и .agents/skills/bmad-agent-architect/SKILL.md, используй локальные правила и шаблоны BMAD 7.2.1. Работай только с планированием. Не меняй код, архив, завершённые задачи, планы реализации и настройки. Не публикуй задачи и не отправляй коммиты.
+      <#assign gate = step["human-approve-architecture-delta"]!{} />
+      Учти последнее решение человека, комментарий и запрос на доработку.
+      ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
+      Сверь утверждённый PRD с кодом и действующей архитектурой. Обнови документ архитектуры в инициативе по template-arch-spine.md или добавь arch-epic-<slug>/arch-epic-<slug>.md по template-arch-epic.md. Опиши дельту, AD, контракты, риски, миграцию, обратимость и проверку. Выполни четыре проверки и запиши отдельные файлы Markdown рядом с документом в reviews/ для rubric (rubric-architecture.md), reality (факты из кода), adversarial (отказы), prd (покрытие требований). Отметь, кто выполнил каждую проверку. Исправь блокирующие замечания, перепроверь. В summary запиши prd и architecture (пути документов), reviews (объект rubric, reality, adversarial, prd → пути отчётов), reviewed_files (все шесть путей от корня проекта → SHA-256 в нижнем регистре), blockers (массив), verdict pass только при отсутствии блокеров. При возврате исправь причины из architecture.json.
+      Каждый нерешённый продуктовый вопрос, включая допущения, уточняй по одному через step-summary.json со status needs_input без route. Укажи фактические step_id, attempt и actions. В clarification.form задай kind human-form, version "1", title и fields. Для вариантов используй необязательный radio с options и отдельный необязательный textarea «Свой ответ», у обоих value null и разные id. Достаточно одного свободного ответа. Без вариантов используй обязательный textarea. Дождись ответа в этой сессии, учти уже принятые решения.
+      Артефакты RUN пиши рядом со step-summary.json в каталоге текущей попытки. В конце запиши step-summary.json по схеме платформы с фактическими step_id, attempt, actions и status done. Скопируй итоговый JSON без изменений в node-result.json.
+    routing_type: static
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_SUMMARY_VALIDATION_FAILED
+        - ACP_REQUEST_FAILED
+        - NODE_VALIDATION_FAILED
+      attempts: 7
+    produced_artifacts:
+      - scope: run
+        path: node-result.json
+        required: true
+    expected_mutations: []
+    on_success:
+      transition: command-check-architecture-artifacts
+  - id: command-check-architecture-artifacts
+    title: Проверить сохранённый результат архитектуры
+    type: command
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-baseline
+        path: baseline.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-architecture-delta
+        path: node-result.json
+    instruction: |
+      set -eu
+      # .hgsdlc/nodes находится в корне RUN, рядом с репозиторием.
+      set -- */flows/verify.py
+      [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "Expected one flows/verify.py" >&2; exit 1; }
+      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+      uv run --script "$1" architecture command-check-architecture-artifacts '{"command-baseline":${(step["command-baseline"].attempt)?c},"ai-architecture-delta":${(step["ai-architecture-delta"].attempt)?c}}'
+    produced_artifacts:
+      - scope: run
+        path: architecture.json
+        required: true
+    expected_mutations: []
+    on_success:
+      transition: human-approve-architecture-delta
+    on_rework:
+      transition: ai-architecture-delta
+      max_loop_count: 6
+      keep_changes: true
+      session_policy: new_session
+  - id: human-approve-architecture-delta
+    title: Гейт «Архитектура фичи готова»
+    type: human_approval
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-architecture-delta
+        path: node-result.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-check-architecture-artifacts
+        path: architecture.json
+    instruction: |
+      Проверьте архитектурные решения, изменения контрактов и четыре отчёта. Сверьте пути и хеши в architecture.json. Выберите Approve для согласования или Rework с конкретными замечаниями для возврата на доработку.
+    produced_artifacts: []
+    expected_mutations: []
+    on_approve:
+      transition: ai-check-architecture-approval
+    on_rework:
+      transition: ai-architecture-delta
+  - id: ai-check-architecture-approval
+    title: Проверить допуск утверждённой архитектуры
+    type: ai
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-architecture-delta
+        path: node-result.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-check-architecture-artifacts
+        path: architecture.json
+    instruction: |
+      Работай в единственном репозитории RUN с _bmad/config.toml и единственной инициативой в _bmad-output/initiative-*/. Пути проекта считай от корня репозитория. Прочитай AGENTS.md и .agents/skills/bmad-agent-architect/SKILL.md, используй локальные правила и шаблоны BMAD 7.2.1. Работай только с планированием. Не меняй код, архив, завершённые задачи, планы реализации и настройки. Не публикуй задачи и не отправляй коммиты.
+      <#assign gate = step["human-approve-architecture-delta"]!{} />
+      Учти последнее решение человека, комментарий и запрос на доработку.
+      ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
+      Сверь решение Approve, номер попытки и SHA-256 всех файлов из architecture.json. Если есть расхождения или комментарий требует изменений, запиши причину и on_blocked. Иначе on_success. Ничего не меняй.
+      Каждый нерешённый продуктовый вопрос, включая допущения, уточняй по одному через step-summary.json со status needs_input без route. Укажи фактические step_id, attempt и actions. В clarification.form задай kind human-form, version "1", title и fields. Для вариантов используй необязательный radio с options и отдельный необязательный textarea «Свой ответ», у обоих value null и разные id. Достаточно одного свободного ответа. Без вариантов используй обязательный textarea. Дождись ответа в этой сессии, учти уже принятые решения.
+      Артефакты RUN пиши рядом со step-summary.json в каталоге текущей попытки. В конце запиши step-summary.json по схеме платформы с фактическими step_id, attempt, actions и status done. Укажи route.
+    routing_type: dynamic
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_SUMMARY_VALIDATION_FAILED
+        - TRANSITION_NOT_FOUND
+        - ACP_REQUEST_FAILED
+        - NODE_VALIDATION_FAILED
+      attempts: 5
+    produced_artifacts: []
+    expected_mutations: []
+    on_success:
+      transition: ai-propose-epics
+    on_blocked:
+      transition: human-approve-architecture-delta
+      max_loop_count: 3
+  - id: ai-propose-epics
+    type: ai
+    title: Предложить границы эпиков и порядок работ
+    routing_type: static
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_SUMMARY_VALIDATION_FAILED
+        - TRANSITION_NOT_FOUND
+        - ACP_REQUEST_FAILED
+        - NODE_VALIDATION_FAILED
+      attempts: 7
+    on_success:
+      transition: human-approve-epics
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-analyze-feature
+        path: feature-analysis.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-finalize-prd
+        path: node-result.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-architecture-delta
+        path: node-result.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-baseline
+        path: baseline.json
+    produced_artifacts:
+      - scope: run
+        path: epic-map.md
+        required: true
+    expected_mutations: []
+    instruction: |
+      Работай в единственном репозитории RUN с _bmad/config.toml и единственной инициативой в _bmad-output/initiative-*/. Пути проекта считай от корня репозитория. Прочитай AGENTS.md и .agents/skills/bmad-agent-po/SKILL.md, используй локальные правила и шаблоны BMAD 7.2.1. Работай только с планированием. Не меняй код, архив, завершённые задачи, планы реализации и настройки. Не публикуй задачи и не отправляй коммиты.
+      <#assign gate = step["human-approve-epics"]!{} />
+      Учти последнее решение человека, комментарий и запрос на доработку.
+      ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
+      Подготовь только предложение epic-map.md по SPEC и TICKETS, references/spec.md и slice.md. Сопоставь результаты фичи с текущими возможностями, инвариантами и OKR. Для каждой вертикальной части предложи границы, владельца требований, следующий свободный ID по tickets.py status, зависимости и Done when. Объясни, какие изменения нужны в UX, PRD и архитектуре каждого эпика. Сверь исходники с ранее принятыми решениями. До согласования дерево не меняй.
+      Каждый нерешённый продуктовый вопрос, включая допущения, уточняй по одному через step-summary.json со status needs_input без route. Укажи фактические step_id, attempt и actions. В clarification.form задай kind human-form, version "1", title и fields. Для вариантов используй необязательный radio с options и отдельный необязательный textarea «Свой ответ», у обоих value null и разные id. Достаточно одного свободного ответа. Без вариантов используй обязательный textarea. Дождись ответа в этой сессии, учти уже принятые решения.
+      Артефакты RUN пиши рядом со step-summary.json в каталоге текущей попытки. В конце запиши step-summary.json по схеме платформы с фактическими step_id, attempt, actions и status done.
+  - id: human-approve-epics
+    type: human_approval
+    title: Согласовать границы эпиков
+    assignee: TEAM_MEMBER
+    produced_artifacts: []
+    expected_mutations: []
+    on_approve:
+      transition: ai-decompose-epics
+    on_rework:
+      transition: ai-propose-epics
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-analyze-feature
+        path: feature-analysis.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-propose-epics
+        path: epic-map.md
+    instruction: |
+      Сверьте границы эпиков, зависимости, ожидаемый результат и связь с согласованным PRD. Выберите Approve для согласования или Rework с конкретными замечаниями для возврата на доработку.
+  - id: ai-decompose-epics
+    title: Обновить инициативу и сформировать дерево эпиков
+    type: ai
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-analyze-feature
+        path: feature-analysis.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-finalize-prd
+        path: node-result.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-architecture-delta
+        path: node-result.json
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-check-tickets
+        path: tree.json
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-gate-check
+        path: readiness-report.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-apply-change-proposal
+        path: apply-summary.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-propose-epics
+        path: epic-map.md
+    instruction: |
+      Работай в единственном репозитории RUN с _bmad/config.toml и единственной инициативой в _bmad-output/initiative-*/. Пути проекта считай от корня репозитория. Прочитай AGENTS.md и .agents/skills/bmad-agent-po/SKILL.md, используй локальные правила и шаблоны BMAD 7.2.1. Работай только с планированием. Не меняй код, архив, завершённые задачи, планы реализации и настройки. Не публикуй задачи и не отправляй коммиты.
+      Следуй утверждённому epic-map.md, при перепланировании учти только одобренные изменения. Примени SPEC и TICKETS по references/spec.md и slice.md. Обнови одноимённый документ инициативы, sources и companions. Сохрани исторические R<n>. Для новых возможностей используй CAP-N или E01.. из PRD, для требований эпика E0X-REQ-xx. Следуй assets/initiative-template.md и assets/epic-template.md. Не выдумывай метрики или оценки. Для UX сверяй DESIGN.md и EXPERIENCE.md либо предложи их подготовку через bmad-agent-ux-designer. При необходимости дополни проектную документацию эпика по шаблонам prd-epic и arch-epic, не меняя принятых решений. Добавь новые эпики в tickets/tickets.toml, для каждого создай tickets/epic-<slug>/epic-<slug>.md и вложенный tickets/tickets.toml с [[entry]] по assets/tickets-template.toml. Укажи parent, covers, требования эпика, зависимости after, refine = true, описание, verify, risk, hitl, контекст и критерии. Сохрани идентификаторы старых задач. Не открывай заново закрытый эпик. При повторе исправляй созданные задачи без дубликатов, учитывай tree.json, readiness и одобренные изменения. Запиши список ID, путей и связей в breakdown.md.
+      Каждый нерешённый продуктовый вопрос, включая допущения, уточняй по одному через step-summary.json со status needs_input без route. Укажи фактические step_id, attempt и actions. В clarification.form задай kind human-form, version "1", title и fields. Для вариантов используй необязательный radio с options и отдельный необязательный textarea «Свой ответ», у обоих value null и разные id. Достаточно одного свободного ответа. Без вариантов используй обязательный textarea. Дождись ответа в этой сессии, учти уже принятые решения.
+      Артефакты RUN пиши рядом со step-summary.json в каталоге текущей попытки. В конце запиши step-summary.json по схеме платформы с фактическими step_id, attempt, actions и status done.
+      <#assign approval = step["human-approve-readiness"]!{} />
+      Замечания по историям: ${approval.rework_instruction!""} ${approval.comment!""}
+    routing_type: static
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_VALIDATION_FAILED
+      attempts: 7
+    produced_artifacts:
+      - scope: run
+        path: breakdown.md
+        required: true
+    expected_mutations: []
+    on_success:
+      transition: ai-refine-stories
+  - id: ai-refine-stories
+    type: ai
+    title: Уточнить требования и критерии приёмки историй
+    routing_type: static
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_SUMMARY_VALIDATION_FAILED
+        - TRANSITION_NOT_FOUND
+        - ACP_REQUEST_FAILED
+        - NODE_VALIDATION_FAILED
+      attempts: 7
+    on_success:
+      transition: command-check-tickets
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-analyze-feature
+        path: feature-analysis.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-decompose-epics
+        path: breakdown.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-check-tickets
+        path: tree.json
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-apply-change-proposal
+        path: apply-summary.md
+    produced_artifacts:
+      - scope: run
+        path: stories.md
+        required: true
+    expected_mutations: []
+    instruction: |
+      Работай в единственном репозитории RUN с _bmad/config.toml и единственной инициативой в _bmad-output/initiative-*/. Пути проекта считай от корня репозитория. Прочитай AGENTS.md и .agents/skills/bmad-agent-po/SKILL.md, используй локальные правила и шаблоны BMAD 7.2.1. Работай только с планированием. Не меняй код, архив, завершённые задачи, планы реализации и настройки. Не публикуй задачи и не отправляй коммиты.
+      REFINE по references/ticket.md для каждой новой истории. Проверь refine = true у записи. Получи файл через uv run _bmad/method/scripts/tickets.py pull <папка эпика> <id>, если его ещё нет. По assets/story-template.md заполни story-<slug>.md с id, parent, covers, context, after, hitl и risk. В YAML до согласования оставь отдельную строку refined: false. В ## Requirements сформулируй проверяемые условия EARS, включая отказ. В ## Verification опиши вход, ожидаемое наблюдение и способ проверки. В обоих разделах назови каждый ID из covers буквально. Сверь OKR и INV, Story Coverage Matrix, зависимости и готовность эпика. Проверь spec_lint.py как рекомендацию. В stories.md перечисли каждую историю с ID, путём, полным текстом требований и проверок для согласования. Не ставь refined: true у историй.
+      Каждый нерешённый продуктовый вопрос, включая допущения, уточняй по одному через step-summary.json со status needs_input без route. Укажи фактические step_id, attempt и actions. В clarification.form задай kind human-form, version "1", title и fields. Для вариантов используй необязательный radio с options и отдельный необязательный textarea «Свой ответ», у обоих value null и разные id. Достаточно одного свободного ответа. Без вариантов используй обязательный textarea. Дождись ответа в этой сессии, учти уже принятые решения.
+      Артефакты RUN пиши рядом со step-summary.json в каталоге текущей попытки. В конце запиши step-summary.json по схеме платформы с фактическими step_id, attempt, actions и status done.
+  - id: command-check-tickets
+    title: Проверить дерево задач и покрытие требований
+    type: command
+    on_success:
+      transition: ai-tea-test-design
+    on_rework:
+      transition: ai-decompose-epics
+      max_loop_count: 3
+      session_policy: new_session
+      keep_changes: true
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-baseline
+        path: baseline.json
+    instruction: |
+      set -eu
+      # .hgsdlc/nodes находится в корне RUN, рядом с репозиторием.
+      set -- */flows/verify.py
+      [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "Expected one flows/verify.py" >&2; exit 1; }
+      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+      uv run --script "$1" tree command-check-tickets '{"command-baseline":${(step["command-baseline"].attempt)?c}}'
+    produced_artifacts:
+      - scope: run
+        path: tree.json
+        required: true
+    expected_mutations: []
+  - id: ai-tea-test-design
+    type: ai
+    title: Оценить риски и спланировать проверки TEA
+    routing_type: static
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_SUMMARY_VALIDATION_FAILED
+        - TRANSITION_NOT_FOUND
+        - ACP_REQUEST_FAILED
+        - NODE_VALIDATION_FAILED
+      attempts: 7
+    on_success:
+      transition: ai-gate-check
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-check-tickets
+        path: tree.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-refine-stories
+        path: stories.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-analyze-feature
+        path: feature-analysis.md
+    produced_artifacts:
+      - scope: run
+        path: test-design.md
+        required: true
+      - scope: project
+        path: _bmad-output/test-artifacts/run-*/test-design.md
+        required: true
+    expected_mutations: []
+    instruction: |
+      Работай в единственном репозитории RUN с _bmad/config.toml и единственной инициативой в _bmad-output/initiative-*/. Пути проекта считай от корня репозитория. Прочитай AGENTS.md и .agents/skills/bmad-tea-test-design/SKILL.md, используй локальные правила и шаблоны BMAD 7.2.1. Работай только с планированием. Не меняй код, архив, завершённые задачи, планы реализации и настройки. Не публикуй задачи и не отправляй коммиты.
+      Подготовь test-design.md по новым эпикам. Для каждого требования укажи риск, вероятность и влияние, приоритет, уровень проверки, входы, ожидаемое поведение и имеющиеся свидетельства из backend/src/test и autotests. Отдели запланированное покрытие от выполненного. Оставь TEA Automate red и expand для реализации, TEA Trace и независимую приёмку для проверки результата. Не создавай тестовый код. Сохрани копию в _bmad-output/test-artifacts/run-${run.id}/test-design.md.
+      Каждый нерешённый продуктовый вопрос, включая допущения, уточняй по одному через step-summary.json со status needs_input без route. Укажи фактические step_id, attempt и actions. В clarification.form задай kind human-form, version "1", title и fields. Для вариантов используй необязательный radio с options и отдельный необязательный textarea «Свой ответ», у обоих value null и разные id. Достаточно одного свободного ответа. Без вариантов используй обязательный textarea. Дождись ответа в этой сессии, учти уже принятые решения.
+      Артефакты RUN пиши рядом со step-summary.json в каталоге текущей попытки. В конце запиши step-summary.json по схеме платформы с фактическими step_id, attempt, actions и status done.
+  - id: ai-gate-check
+    title: Проверить готовность к разработке (Implementation Readiness)
+    type: ai
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-check-tickets
+        path: tree.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-analyze-feature
+        path: feature-analysis.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-decompose-epics
+        path: breakdown.md
+      - type: artifact_ref
+        required: false
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-apply-change-proposal
+        path: apply-summary.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-refine-stories
+        path: stories.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-tea-test-design
+        path: test-design.md
+    instruction: |
+      Работай в единственном репозитории RUN с _bmad/config.toml и единственной инициативой в _bmad-output/initiative-*/. Пути проекта считай от корня репозитория. Прочитай AGENTS.md и .agents/skills/bmad-agent-po/SKILL.md, используй локальные правила и шаблоны BMAD 7.2.1. Работай только с планированием. Не меняй код, архив, завершённые задачи, планы реализации и настройки. Не публикуй задачи и не отправляй коммиты.
+      <#assign gate = step["human-approve-readiness"]!{} />
+      Учти последнее решение человека, комментарий и запрос на доработку.
+      ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
+      Выполни VALIDATE по references/validate.md и validate-checks.md. Для каждого нового ID из tree.json сверь всю цепочку от PRD до verify, зависимости, архитектуру, UX и отрицательные сценарии. Сверь stories.md и test-design.md с текущими файлами. При замечаниях к критериям отправь на доработку. Не меняй файлы проекта. Раздели запланированные и выполненные проверки. Запиши readiness-report.md с выводом, пробелами и доказательствами. Если меняется объём или исходные решения, on_correct_course. Для дефектов декомпозиции on_rework. Только при готовности on_success.
+      Каждый нерешённый продуктовый вопрос, включая допущения, уточняй по одному через step-summary.json со status needs_input без route. Укажи фактические step_id, attempt и actions. В clarification.form задай kind human-form, version "1", title и fields. Для вариантов используй необязательный radio с options и отдельный необязательный textarea «Свой ответ», у обоих value null и разные id. Достаточно одного свободного ответа. Без вариантов используй обязательный textarea. Дождись ответа в этой сессии, учти уже принятые решения.
+      Артефакты RUN пиши рядом со step-summary.json в каталоге текущей попытки. В конце запиши step-summary.json по схеме платформы с фактическими step_id, attempt, actions и status done. Укажи route.
+    routing_type: dynamic
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_SUMMARY_VALIDATION_FAILED
+        - TRANSITION_NOT_FOUND
+        - ACP_REQUEST_FAILED
+        - NODE_VALIDATION_FAILED
+      attempts: 7
+    produced_artifacts:
+      - scope: run
+        path: readiness-report.md
+        required: true
+    expected_mutations: []
+    on_success:
+      transition: human-approve-readiness
+    on_correct_course:
+      transition: ai-prepare-replan
+    on_rework:
+      transition: ai-decompose-epics
+      max_loop_count: 3
+      keep_changes: true
+      session_policy: new_session
+  - id: human-approve-readiness
+    title: Согласовать требования и проверки каждой истории
+    type: human_approval
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-gate-check
+        path: readiness-report.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-check-tickets
+        path: tree.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-refine-stories
+        path: stories.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-tea-test-design
+        path: test-design.md
+    instruction: |
+      Сверьте каждую историю в stories.md с Verification, рисками TEA и критериями. Approve подтвердит весь перечисленный набор и установит refined: true только для его историй. Для изменения хотя бы одного критерия укажите ID и выберите Rework. Выберите Approve для согласования или Rework с конкретными замечаниями для возврата на доработку.
+    produced_artifacts: []
+    expected_mutations: []
+    on_approve:
+      transition: command-approve-stories
+    on_rework:
+      transition: ai-decompose-epics
+  - id: ai-prepare-replan
+    title: Подготовить решение о корректировке курса
+    type: ai
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-gate-check
+        path: readiness-report.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-check-tickets
+        path: tree.json
+    instruction: |
+      Работай в единственном репозитории RUN с _bmad/config.toml и единственной инициативой в _bmad-output/initiative-*/. Пути проекта считай от корня репозитория. Прочитай AGENTS.md и .agents/skills/bmad-agent-po/SKILL.md, используй локальные правила и шаблоны BMAD 7.2.1. Работай только с планированием. Не меняй код, архив, завершённые задачи, планы реализации и настройки. Не публикуй задачи и не отправляй коммиты.
+      Используй REPLAN, references/replan.md. В replan-decision.md опиши причину, затронутые требования и ID задач, варианты и риски. Не меняй файлы проекта.
+      Каждый нерешённый продуктовый вопрос, включая допущения, уточняй по одному через step-summary.json со status needs_input без route. Укажи фактические step_id, attempt и actions. В clarification.form задай kind human-form, version "1", title и fields. Для вариантов используй необязательный radio с options и отдельный необязательный textarea «Свой ответ», у обоих value null и разные id. Достаточно одного свободного ответа. Без вариантов используй обязательный textarea. Дождись ответа в этой сессии, учти уже принятые решения.
+      Артефакты RUN пиши рядом со step-summary.json в каталоге текущей попытки. В конце запиши step-summary.json по схеме платформы с фактическими step_id, attempt, actions и status done.
+    routing_type: static
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_VALIDATION_FAILED
+      attempts: 7
+    produced_artifacts:
+      - scope: run
+        path: replan-decision.md
+        required: true
+    expected_mutations: []
+    on_success:
+      transition: ai-generate-change-proposal
+  - id: ai-generate-change-proposal
+    title: REPLAN · Подготовить изменения плана
+    type: ai
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-gate-check
+        path: readiness-report.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-prepare-replan
+        path: replan-decision.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-check-tickets
+        path: tree.json
+    instruction: |
+      Работай в единственном репозитории RUN с _bmad/config.toml и единственной инициативой в _bmad-output/initiative-*/. Пути проекта считай от корня репозитория. Прочитай AGENTS.md и .agents/skills/bmad-agent-po/SKILL.md, используй локальные правила и шаблоны BMAD 7.2.1. Работай только с планированием. Не меняй код, архив, завершённые задачи, планы реализации и настройки. Не публикуй задачи и не отправляй коммиты.
+      <#assign gate = step["human-approve-change-proposal"]!{} />
+      Учти последнее решение человека, комментарий и запрос на доработку.
+      ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
+      Подготовь change-proposal.md с точными изменениями, путями и ID, последствиями для PRD, архитектуры, тестов и задач, способом проверки и отката. До согласования проект не меняй.
+      Каждый нерешённый продуктовый вопрос, включая допущения, уточняй по одному через step-summary.json со status needs_input без route. Укажи фактические step_id, attempt и actions. В clarification.form задай kind human-form, version "1", title и fields. Для вариантов используй необязательный radio с options и отдельный необязательный textarea «Свой ответ», у обоих value null и разные id. Достаточно одного свободного ответа. Без вариантов используй обязательный textarea. Дождись ответа в этой сессии, учти уже принятые решения.
+      Артефакты RUN пиши рядом со step-summary.json в каталоге текущей попытки. В конце запиши step-summary.json по схеме платформы с фактическими step_id, attempt, actions и status done.
+    routing_type: static
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_SUMMARY_VALIDATION_FAILED
+        - TRANSITION_NOT_FOUND
+        - NODE_VALIDATION_FAILED
+      attempts: 7
+    produced_artifacts:
+      - scope: run
+        path: change-proposal.md
+        required: true
+    expected_mutations: []
+    on_success:
+      transition: human-approve-change-proposal
+  - id: human-approve-change-proposal
+    title: Согласовать изменения плана
+    type: human_approval
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-gate-check
+        path: readiness-report.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-generate-change-proposal
+        path: change-proposal.md
+    instruction: |
+      Сверьте причины и последствия изменения плана. Approve разрешает применить только перечисленные правки. Выберите Approve для согласования или Rework с конкретными замечаниями для возврата на доработку.
+    produced_artifacts: []
+    expected_mutations: []
+    on_approve:
+      transition: ai-apply-change-proposal
+    on_rework:
+      transition: ai-generate-change-proposal
+  - id: ai-apply-change-proposal
+    title: REPLAN · Применить согласованные изменения
+    type: ai
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-generate-change-proposal
+        path: change-proposal.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-gate-check
+        path: readiness-report.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-check-tickets
+        path: tree.json
+    instruction: |
+      Работай в единственном репозитории RUN с _bmad/config.toml и единственной инициативой в _bmad-output/initiative-*/. Пути проекта считай от корня репозитория. Прочитай AGENTS.md и .agents/skills/bmad-agent-po/SKILL.md, используй локальные правила и шаблоны BMAD 7.2.1. Работай только с планированием. Не меняй код, архив, завершённые задачи, планы реализации и настройки. Не публикуй задачи и не отправляй коммиты.
+      <#assign gate = step["human-approve-change-proposal"]!{} />
+      Учти последнее решение человека, комментарий и запрос на доработку.
+      ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
+      Проверь согласование и текущие версии файлов. Примени только одобренный REPLAN, используя нужные локальные навыки PM, архитектора и bmad-tea-test-design. Перепроверь затронутые документы и актуализируй тестовый дизайн. Запиши изменённые пути, ID, результаты и оставшиеся вопросы в apply-summary.md.
+      Каждый нерешённый продуктовый вопрос, включая допущения, уточняй по одному через step-summary.json со status needs_input без route. Укажи фактические step_id, attempt и actions. В clarification.form задай kind human-form, version "1", title и fields. Для вариантов используй необязательный radio с options и отдельный необязательный textarea «Свой ответ», у обоих value null и разные id. Достаточно одного свободного ответа. Без вариантов используй обязательный textarea. Дождись ответа в этой сессии, учти уже принятые решения.
+      Артефакты RUN пиши рядом со step-summary.json в каталоге текущей попытки. В конце запиши step-summary.json по схеме платформы с фактическими step_id, attempt, actions и status done.
+    routing_type: static
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - NODE_VALIDATION_FAILED
+      attempts: 7
+    produced_artifacts:
+      - scope: run
+        path: apply-summary.md
+        required: true
+    expected_mutations: []
+    on_success:
+      transition: ai-refine-stories
+      max_loop_count: 3
+  - id: command-approve-stories
+    title: Зафиксировать согласованные критерии и пересчитать очередь
+    type: command
+    on_success:
+      transition: ai-build-handoff
+    on_rework:
+      transition: ai-decompose-epics
+      max_loop_count: 3
+      session_policy: new_session
+      keep_changes: true
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-baseline
+        path: baseline.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-check-tickets
+        path: tree.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-refine-stories
+        path: stories.md
+    instruction: |
+      set -eu
+      # .hgsdlc/nodes находится в корне RUN, рядом с репозиторием.
+      set -- */flows/verify.py
+      [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "Expected one flows/verify.py" >&2; exit 1; }
+      export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+      uv run --script "$1" approve command-approve-stories '{"command-baseline":${(step["command-baseline"].attempt)?c},"command-check-tickets":${(step["command-check-tickets"].attempt)?c},"decision":"${step["human-approve-readiness"].decision}"}'
+    produced_artifacts:
+      - scope: run
+        path: approve.json
+        required: true
+    expected_mutations: []
+  - id: ai-build-handoff
+    title: Подготовить очередь задач BMAD Build
+    type: ai
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-check-tickets
+        path: tree.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-gate-check
+        path: readiness-report.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-approve-stories
+        path: approve.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-tea-test-design
+        path: test-design.md
+    instruction: |
+      Работай в единственном репозитории RUN с _bmad/config.toml и единственной инициативой в _bmad-output/initiative-*/. Пути проекта считай от корня репозитория. Прочитай AGENTS.md и .agents/skills/bmad-agent-po/SKILL.md, используй локальные правила и шаблоны BMAD 7.2.1. Работай только с планированием. Не меняй код, архив, завершённые задачи, планы реализации и настройки. Не публикуй задачи и не отправляй коммиты.
+      Используй BOARD в режиме чтения. Составь handoff.md по актуальному next из approve.json и свежему status для новых задач. Покажи порядок, after, hitl, что требует REFINE и что готово для bmad-build. Укажи будущие проверки TEA, кто выполняет независимую приёмку и что должен увидеть пользователь. Не выдавай готовность к Build за приёмку реализации. Сохрани копию в _bmad-output/reports/run-${run.id}/handoff.md. Не запускай реализацию и не меняй статусы или оценки без решения человека.
+      Каждый нерешённый продуктовый вопрос, включая допущения, уточняй по одному через step-summary.json со status needs_input без route. Укажи фактические step_id, attempt и actions. В clarification.form задай kind human-form, version "1", title и fields. Для вариантов используй необязательный radio с options и отдельный необязательный textarea «Свой ответ», у обоих value null и разные id. Достаточно одного свободного ответа. Без вариантов используй обязательный textarea. Дождись ответа в этой сессии, учти уже принятые решения.
+      Артефакты RUN пиши рядом со step-summary.json в каталоге текущей попытки. В конце запиши step-summary.json по схеме платформы с фактическими step_id, attempt, actions и status done.
+    routing_type: static
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - ACP_TIMEOUT
+        - NODE_VALIDATION_FAILED
+      attempts: 7
+    produced_artifacts:
+      - scope: run
+        path: handoff.md
+        required: true
+      - scope: project
+        path: _bmad-output/reports/run-*/handoff.md
+        required: true
+    expected_mutations: []
+    on_success:
+      transition: ai-epic-requirements-html
+  - id: ai-epic-requirements-html
+    title: Собрать HTML-страницу требований эпика
+    type: ai
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-analyze-feature
+        path: feature-analysis.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: command-check-tickets
+        path: tree.json
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-gate-check
+        path: readiness-report.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-build-handoff
+        path: handoff.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-refine-stories
+        path: stories.md
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-tea-test-design
+        path: test-design.md
+    instruction: |
+      Работай в единственном репозитории RUN с _bmad/config.toml и единственной инициативой в _bmad-output/initiative-*/. Пути проекта считай от корня репозитория. Прочитай AGENTS.md и .agents/skills/bmad-agent-po/SKILL.md, используй локальные правила и шаблоны BMAD 7.2.1. Работай только с планированием. Не меняй код, архив, завершённые задачи, планы реализации и настройки. Не публикуй задачи и не отправляй коммиты.
+      <#assign gate = step["human-approve-epic-requirements-html"]!{} />
+      Учти последнее решение человека, комментарий и запрос на доработку.
+      ${gate.decision!""} ${gate.comment!""} ${gate.rework_instruction!""}
+      Создай автономный отчёт _bmad-output/reports/run-${run.id}/requirements.html на русском с навигацией по эпикам, критериями, связями требований с ID задач, рисками, сценариями тестов и очередью. Используй семантический HTML, встроенные стили и экранируй текст. Без внешних ресурсов и скриптов. Приложи точную копию requirements.html к результату RUN.
+      Каждый нерешённый продуктовый вопрос, включая допущения, уточняй по одному через step-summary.json со status needs_input без route. Укажи фактические step_id, attempt и actions. В clarification.form задай kind human-form, version "1", title и fields. Для вариантов используй необязательный radio с options и отдельный необязательный textarea «Свой ответ», у обоих value null и разные id. Достаточно одного свободного ответа. Без вариантов используй обязательный textarea. Дождись ответа в этой сессии, учти уже принятые решения.
+      Артефакты RUN пиши рядом со step-summary.json в каталоге текущей попытки. В конце запиши step-summary.json по схеме платформы с фактическими step_id, attempt, actions и status done.
+    routing_type: static
+    clarification:
+      enabled: true
+      assignee: TEAM_MEMBER
+    retry_policy:
+      on_errors:
+        - MISSING_EXECUTION_CONTEXT
+        - AGENT_EXECUTION_FAILED
+        - AGENT_SESSION_RESUME_FAILED
+        - ACP_TIMEOUT
+        - NODE_VALIDATION_FAILED
+      attempts: 7
+    produced_artifacts:
+      - scope: run
+        path: requirements.html
+        required: true
+      - scope: project
+        path: _bmad-output/reports/run-*/requirements.html
+        required: true
+    expected_mutations: []
+    on_success:
+      transition: human-approve-epic-requirements-html
+  - id: human-approve-epic-requirements-html
+    title: Проверить итоговый отчёт по эпикам
+    type: human_approval
+    execution_context:
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-epic-requirements-html
+        path: requirements.html
+      - type: artifact_ref
+        required: true
+        scope: run
+        transfer_mode: by_ref
+        node_id: ai-build-handoff
+        path: handoff.md
+    instruction: |
+      Сверьте HTML с требованиями и очередью по эпикам. Проверьте критерии, ID и порядок работ. Выберите Approve для согласования или Rework с конкретными замечаниями для возврата на доработку.
+    produced_artifacts: []
+    expected_mutations: []
+    on_approve:
+      transition: terminal-complete
+    on_rework:
+      transition: ai-epic-requirements-html
+  - id: terminal-complete
+    title: Flow завершён
+    type: terminal
+    execution_context: []
+    produced_artifacts: []
+    expected_mutations: []
