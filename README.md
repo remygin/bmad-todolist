@@ -3,6 +3,10 @@
 Kanban-приложение на Spring Boot + React с JWT-аутентификацией администратора,
 несколькими досками, настраиваемыми колонками и drag-and-drop карточек.
 
+## Планирование
+
+[Как запустить Flow BMAD 7 в HGSDLC](flows/README.md) · [Что перенесено из v6](./_bmad-output/migration-v6-v7/migration-v6-v7.md)
+
 ## Стек
 
 - **Backend:** Java 17, Spring Boot 4, Spring Security, JPA, Flyway, JWT

@@ -1,0 +1,17 @@
+[[epic]]
+id = 1
+slug = "epic-admin-session"
+title = "Вход и сессия Администратора"
+covers = ["R1", "R2", "R3", "R4", "R15"]
+
+[[epic]]
+id = 2
+slug = "epic-boards-and-columns"
+title = "Управление досками и колонками"
+covers = ["R5", "R6", "R7", "R8", "R9", "R10"]
+
+[[epic]]
+id = 3
+slug = "epic-board-cards"
+title = "Ведение карточек на доске"
+covers = ["R11", "R12", "R13", "R14"]
