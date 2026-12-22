@@ -1,7 +1,7 @@
 ---
 title: Фильтр карточек по заголовку
 template: prd-epic
-status: draft
+status: final
 created: 2026-12-22
 updated: 2026-12-22
 ---
