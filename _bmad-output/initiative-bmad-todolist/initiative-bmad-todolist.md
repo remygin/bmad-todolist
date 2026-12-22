@@ -3,6 +3,7 @@ title: BMAD Todo List
 type: initiative
 sources:
 - _bmad-output/initiative-bmad-todolist/prd-bmad-todolist-2026-07-18/prd-bmad-todolist-2026-07-18.md
+- _bmad-output/initiative-bmad-todolist/prd-epic-board-card-title-filter/prd-epic-board-card-title-filter.md
 companions:
 - _bmad-output/initiative-bmad-todolist/architecture-bmad-todolist-2026-07-18/architecture-bmad-todolist-2026-07-18.md
 ---
@@ -34,6 +35,8 @@ R12 (FR-12): Администратор может изменить заголо
 R13 (FR-13): Администратор может удалить Карточку после подтверждения в UI; позиции оставшихся в Колонке нормализуются; чужая/несуществующая — 404.
 R14 (FR-14): Администратор может переместить Карточку (мышь/касание/клавиатура через drag-handle) по `targetStatus` + `targetIndex`; сервер атомарно применяет и нормализует Позиции; индекс вне диапазона — 400; UI оптимистически обновляет порядок и откатывает при ошибке; при успехе move UI не перечитывает Доску и не применяет ответ move (серверный порядок виден после следующей загрузки).
 R15 (FR-15): `GET /actuator/health` доступен без Сессии и возвращает HTTP 200 с `status: "UP"` при работоспособности; подробности внутренних компонентов не раскрываются.
+
+CAP-4: Администратор может фильтровать Карточки текущей Доски по буквальной подстроке заголовка без учёта регистра. Фильтр действует только на отображение, сохраняет полный порядок и позиции, не отправляет запросов и отключает перемещение Карточек до очистки. Владелец: E04 — фильтр Карточек по заголовку; детализация и критерии — в `prd-epic-board-card-title-filter/prd-epic-board-card-title-filter.md`.
 
 ## Constraints
 
