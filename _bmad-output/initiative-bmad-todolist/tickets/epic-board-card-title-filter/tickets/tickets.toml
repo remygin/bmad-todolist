@@ -1,0 +1,29 @@
+[[entry]]
+id = 1
+type = "story"
+title = "Поиск и отображение"
+description = "Администратор сразу видит совпадения заголовков на открытой Доске, сохраняя три Колонки и полный порядок Карточек."
+verify = "E04-REQ-01: поле над Колонками; E04-REQ-02: поиск только по заголовку текущей Доски; E04-REQ-03: регистр, краевые и внутренние пробелы, е/ё; E04-REQ-04: пустой запрос; E04-REQ-05: три Колонки и счётчики; E04-REQ-06: нет совпадений; E04-REQ-07: пустая Доска; E04-REQ-14: запрос только в состоянии страницы; E04-REQ-15: без серверного обращения. Проверить E04-INV-1 и E04-INV-3."
+covers = ["E04-REQ-01", "E04-REQ-02", "E04-REQ-03", "E04-REQ-04", "E04-REQ-05", "E04-REQ-06", "E04-REQ-07", "E04-REQ-14", "E04-REQ-15"]
+invariants = ["E04-INV-1", "E04-INV-3"]
+context = ["_bmad-output/initiative-bmad-todolist/prd-epic-board-card-title-filter/prd-epic-board-card-title-filter.md", "_bmad-output/initiative-bmad-todolist/arch-epic-board-card-title-filter/arch-epic-board-card-title-filter.md", "_bmad-output/initiative-bmad-todolist/tickets/epic-board-card-title-filter/ux-epic-board-card-title-filter/DESIGN.md", "_bmad-output/initiative-bmad-todolist/tickets/epic-board-card-title-filter/ux-epic-board-card-title-filter/EXPERIENCE.md", "frontend/src/pages/BoardsPage.tsx", "frontend/src/components/kanban/KanbanBoard.tsx", "frontend/src/components/kanban/KanbanColumn.tsx"]
+references = ["design — _bmad-output/initiative-bmad-todolist/tickets/epic-board-card-title-filter/ux-epic-board-card-title-filter/DESIGN.md", "experience — _bmad-output/initiative-bmad-todolist/tickets/epic-board-card-title-filter/ux-epic-board-card-title-filter/EXPERIENCE.md#поиск-и-отображение", "experience — _bmad-output/initiative-bmad-todolist/tickets/epic-board-card-title-filter/ux-epic-board-card-title-filter/EXPERIENCE.md#работа-при-фильтре-и-очистка", "prd — _bmad-output/initiative-bmad-todolist/prd-epic-board-card-title-filter/prd-epic-board-card-title-filter.md#карта-историй", "architecture — _bmad-output/initiative-bmad-todolist/arch-epic-board-card-title-filter/arch-epic-board-card-title-filter.md#AD-13"]
+after = []
+hitl = false
+risk = "medium"
+refine = true
+
+[[entry]]
+id = 2
+type = "story"
+title = "Безопасность перемещения и операций под фильтром"
+description = "Администратор работает с Карточками при фильтре без случайного перемещения и возвращает полный порядок очисткой запроса."
+verify = "E04-REQ-08: подсказка; E04-REQ-09: операции и ошибки; E04-REQ-10: пересчёт видимости; E04-REQ-11: три способа очистки; E04-REQ-12: полный порядок и перемещение после очистки; E04-REQ-13: сохранение и сброс запроса; E04-REQ-16: запрет перемещения мышью, клавиатурой и касанием. Проверить E04-INV-2 и E04-INV-3, прокрутку, формы и отсутствие moveCard при фильтре."
+covers = ["E04-REQ-08", "E04-REQ-09", "E04-REQ-10", "E04-REQ-11", "E04-REQ-12", "E04-REQ-13", "E04-REQ-16"]
+invariants = ["E04-INV-2", "E04-INV-3"]
+context = ["_bmad-output/initiative-bmad-todolist/prd-epic-board-card-title-filter/prd-epic-board-card-title-filter.md", "_bmad-output/initiative-bmad-todolist/arch-epic-board-card-title-filter/arch-epic-board-card-title-filter.md", "_bmad-output/initiative-bmad-todolist/tickets/epic-board-card-title-filter/ux-epic-board-card-title-filter/DESIGN.md", "_bmad-output/initiative-bmad-todolist/tickets/epic-board-card-title-filter/ux-epic-board-card-title-filter/EXPERIENCE.md", "frontend/src/pages/BoardsPage.tsx", "frontend/src/components/kanban/KanbanBoard.tsx", "frontend/src/components/kanban/KanbanCard.tsx"]
+references = ["design — _bmad-output/initiative-bmad-todolist/tickets/epic-board-card-title-filter/ux-epic-board-card-title-filter/DESIGN.md", "experience — _bmad-output/initiative-bmad-todolist/tickets/epic-board-card-title-filter/ux-epic-board-card-title-filter/EXPERIENCE.md#поиск-и-отображение", "experience — _bmad-output/initiative-bmad-todolist/tickets/epic-board-card-title-filter/ux-epic-board-card-title-filter/EXPERIENCE.md#работа-при-фильтре-и-очистка", "prd — _bmad-output/initiative-bmad-todolist/prd-epic-board-card-title-filter/prd-epic-board-card-title-filter.md#карта-историй", "architecture — _bmad-output/initiative-bmad-todolist/arch-epic-board-card-title-filter/arch-epic-board-card-title-filter.md#AD-14", "architecture — _bmad-output/initiative-bmad-todolist/arch-epic-board-card-title-filter/arch-epic-board-card-title-filter.md#AD-15"]
+after = [1]
+hitl = false
+risk = "medium"
+refine = true
